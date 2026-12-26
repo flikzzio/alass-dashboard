@@ -1,0 +1,10 @@
+__pycache__/
+*.log
+*.bak*
+*.srt
+config.yaml
+asr.conf
+.env
+models/
+cache/
+hook/alass

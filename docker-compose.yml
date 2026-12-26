@@ -1,0 +1,32 @@
+# Set MEDIA to your media folder and APPDATA to the folder holding your Bazarr appdata folders (see README).
+services:
+  asr:
+    build: ./asr
+    command: ["python", "-I", "/work/server.py"]
+    environment:
+      ASR_MODEL: base
+      ASR_THREADS: "3"
+    volumes:
+      - ./asr:/work
+      - ./asr/models:/models
+      - ${MEDIA}:/media:ro
+    ports: ["8900:8900"]
+    restart: unless-stopped
+
+  dashboard:
+    build: ./dashboard
+    environment:
+      BAZARR_1080P: http://${SERVER_IP}:6767
+      BAZARR_4K: http://${SERVER_IP}:6768
+      BAZARR_ANIME: http://${SERVER_IP}:6769
+    volumes:
+      - ./dashboard:/app:ro
+      - ${MEDIA}:/media
+      - ${APPDATA}/bazarr/config:/data/1080p/config:ro
+      - ${APPDATA}/bazarr/tools:/data/1080p/tools
+      - ${APPDATA}/bazarr-4k/config:/data/4k/config:ro
+      - ${APPDATA}/bazarr-4k/tools:/data/4k/tools
+      - ${APPDATA}/bazarr-anime/config:/data/anime/config:ro
+      - ${APPDATA}/bazarr-anime/tools:/data/anime/tools
+    ports: ["8899:8899"]
+    restart: unless-stopped

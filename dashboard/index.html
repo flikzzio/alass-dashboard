@@ -1,0 +1,760 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>alass Sync Monitor</title>
+<style>
+:root {
+  --page: #f4f4f1; --surface: #fcfcfb; --raised: #ffffff; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
+  --grid: #e1e0d9; --axis: #c3c2b7; --track: #e6e5df;
+  --side: #1f2023; --side-ink: #c9c9c4; --side-hi: #ffffff; --side-active: #2c2d31;
+  --good: #0ca30c; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b; --queued: #6da7ec; --none: #b9b8b0;
+  --s1: #86b6ef; --s2: #5598e7; --s3: #2a78d6; --s4: #1c5cab; --s5: #104281;
+  --accent: #2a78d6; --shadow: 0 1px 2px rgba(0,0,0,.06), 0 2px 8px rgba(0,0,0,.05);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #0d0d0d; --surface: #1a1a19; --raised: #222221; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --track: #2c2c2a; --none: #5a5955;
+    --side: #141415; --side-active: #222224;
+    --s1: #184f95; --s2: #256abf; --s3: #3987e5; --s4: #6da7ec; --s5: #9ec5f4; --queued: #3987e5;
+    --accent: #3987e5; --shadow: none;
+  }
+}
+:root[data-theme="dark"] {
+  --page: #0d0d0d; --surface: #1a1a19; --raised: #222221; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+  --grid: #2c2c2a; --axis: #383835; --track: #2c2c2a; --none: #5a5955;
+  --side: #141415; --side-active: #222224;
+  --s1: #184f95; --s2: #256abf; --s3: #3987e5; --s4: #6da7ec; --s5: #9ec5f4; --queued: #3987e5;
+  --accent: #3987e5; --shadow: none;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; color: inherit; }
+code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+/* shell */
+.shell { display: grid; grid-template-columns: 210px minmax(0, 1fr); min-height: 100vh; }
+.side { background: var(--side); color: var(--side-ink); padding: 16px 0; position: sticky; top: 0; height: 100vh; }
+.brand { color: var(--side-hi); font-weight: 700; font-size: 16px; padding: 0 20px 18px; display: flex; gap: 8px; align-items: center; }
+.brand svg { flex: none; }
+.nav a { display: flex; align-items: center; gap: 10px; padding: 10px 20px; border-left: 3px solid transparent; }
+.nav a:hover { color: var(--side-hi); }
+.nav a.on { background: var(--side-active); color: var(--side-hi); border-left-color: var(--accent); }
+.nav svg { width: 18px; height: 18px; flex: none; }
+.side .foot { position: absolute; bottom: 16px; left: 20px; right: 20px; font-size: 12px; display: flex; align-items: center; gap: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.on { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 30%, transparent); }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 24px; background: var(--surface);
+  border-bottom: 1px solid var(--grid); position: sticky; top: 0; z-index: 5; }
+.top h1 { font-size: 18px; margin: 0 auto 0 0; font-weight: 650; }
+.content { padding: 20px 24px 48px; }
+@media (max-width: 760px) {
+  .shell { grid-template-columns: 1fr; }
+  .side { position: static; height: auto; padding: 8px 0; display: flex; align-items: center; overflow-x: auto; }
+  .brand { padding: 0 12px; font-size: 14px; }
+  .nav { display: flex; }
+  .nav a { padding: 8px 12px; border-left: 0; border-bottom: 3px solid transparent; white-space: nowrap; }
+  .nav a.on { border-bottom-color: var(--accent); }
+  .side .foot { display: none; }
+  .top { padding: 10px 16px; position: static; }
+  .content { padding: 16px 16px 40px; }
+}
+
+/* controls */
+.seg { display: inline-flex; border: 1px solid var(--axis); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.seg button { border: 0; background: none; color: var(--ink-2); padding: 6px 12px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--axis); }
+.seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+select, input[type=search] { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--axis);
+  border-radius: 8px; padding: 6px 10px; }
+input[type=search] { width: 220px; max-width: 100%; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+.toolbar .grow { flex: 1; }
+.count { color: var(--muted); font-size: 13px; }
+
+/* status */
+.badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; white-space: nowrap; }
+.ic { width: 16px; height: 16px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 10px; font-weight: 700;
+  color: #fff; flex: none; font-style: normal; line-height: 1; }
+.ic-OK { background: var(--good); } .ic-RESTORED { background: var(--warning); color: #0b0b0b; }
+.ic-REJECT { background: var(--serious); } .ic-FAIL { background: var(--critical); }
+.ic-PENDING { background: var(--queued); } .ic-NONE { background: var(--none); color: var(--ink); }
+.outbar { display: flex; gap: 2px; height: 6px; border-radius: 3px; overflow: hidden; background: var(--track); }
+.outbar span { height: 100%; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink-2); margin-top: 8px; }
+
+/* poster grid */
+.posters { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 18px 14px; }
+.poster { display: block; border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); overflow: hidden;
+  border: 1px solid var(--grid); transition: transform .12s; }
+.poster:hover { transform: translateY(-2px); }
+.poster .img { aspect-ratio: 2 / 3; background: var(--track); position: relative; }
+.poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.poster .ph { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 10px; color: var(--muted); font-size: 13px; }
+.poster .flag { position: absolute; top: 6px; right: 6px; display: flex; gap: 3px; }
+.poster .flag .ic { width: 20px; height: 20px; font-size: 11px; box-shadow: 0 0 0 2px var(--surface); }
+.poster .outbar { border-radius: 0; height: 5px; }
+.poster .cap { padding: 7px 9px 9px; }
+.poster .t { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.poster .m { font-size: 12px; color: var(--muted); }
+.poster.empty { opacity: .55; }
+
+/* tables / cards */
+.card { background: var(--surface); border: 1px solid var(--grid); border-radius: 12px; padding: 16px; box-shadow: var(--shadow); }
+.card + .card { margin-top: 14px; }
+h2 { font-size: 15px; margin: 0 0 4px; font-weight: 600; }
+.sub { color: var(--ink-2); font-size: 13px; }
+.muted { color: var(--muted); }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; font-weight: 600; color: var(--ink-2); font-size: 12px; padding: 7px 8px; border-bottom: 1px solid var(--axis); white-space: nowrap; }
+th.sortable { cursor: pointer; user-select: none; }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+td { padding: 7px 8px; border-bottom: 1px solid var(--grid); vertical-align: middle; }
+tbody tr:last-child td { border-bottom: 0; }
+tr.link { cursor: pointer; } tr.link:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.tile .label { font-size: 12px; color: var(--ink-2); display: flex; align-items: center; gap: 6px; }
+.tile .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .note { font-size: 12px; color: var(--muted); }
+
+/* detail */
+.hero { position: relative; border-radius: 12px; overflow: hidden; background: var(--side); color: #f0efec; margin-bottom: 14px; }
+.hero .bg { position: absolute; inset: 0; background-size: cover; background-position: center 25%; opacity: .28; filter: blur(2px); }
+.hero .in { position: relative; display: flex; gap: 22px; padding: 22px; }
+.hero .pimg { width: 150px; flex: none; aspect-ratio: 2/3; border-radius: 8px; overflow: hidden; background: #333; box-shadow: 0 4px 16px rgba(0,0,0,.4); }
+.hero .pimg img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.hero h2 { font-size: 26px; margin: 0; font-weight: 700; }
+.hero .meta { color: #c3c2b7; font-size: 13px; margin: 4px 0 10px; }
+.hero .ov { font-size: 13px; color: #dcdbd6; max-width: 760px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.hero .stats { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.hero .chip { background: rgba(255,255,255,.1); border-radius: 6px; padding: 5px 10px; font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
+.hero .chip b { font-size: 14px; }
+.hero .outbar { margin-top: 14px; max-width: 520px; background: rgba(255,255,255,.15); }
+.hero .legend { color: #c3c2b7; }
+@media (max-width: 640px) { .hero .in { flex-direction: column; } .hero .pimg { width: 110px; } }
+.back { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); font-size: 13px; margin-bottom: 12px; }
+.back:hover { color: var(--ink); }
+
+.season { background: var(--surface); border: 1px solid var(--grid); border-radius: 12px; margin-bottom: 12px; box-shadow: var(--shadow); overflow: hidden; }
+.season > button { width: 100%; display: flex; align-items: center; gap: 12px; border: 0; background: none; padding: 12px 16px; cursor: pointer; text-align: left; }
+.season > button .name { font-weight: 650; font-size: 15px; }
+.season > button .outbar { width: 140px; margin-left: auto; }
+.season > button .chev { transition: transform .15s; color: var(--muted); }
+.season.open > button .chev { transform: rotate(90deg); }
+.season .eps { display: none; border-top: 1px solid var(--grid); }
+.season.open .eps { display: block; }
+.ep { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 4px 12px; padding: 9px 16px; border-bottom: 1px solid var(--grid); align-items: start; }
+.ep:last-child { border-bottom: 0; }
+.ep .no { color: var(--muted); font-variant-numeric: tabular-nums; padding-top: 3px; }
+.ep .et { font-weight: 550; }
+.ep .ad { color: var(--muted); font-size: 12px; margin-left: 6px; font-weight: 400; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.schip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--axis); background: var(--raised); border-radius: 999px;
+  padding: 3px 10px 3px 4px; font-size: 12px; cursor: pointer; }
+.schip:hover { border-color: var(--accent); }
+.schip[aria-expanded="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.schip .lang { font-weight: 600; }
+.schip .v { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.nosubs { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.panel { grid-column: 1 / -1; background: var(--page); border: 1px solid var(--grid); border-radius: 10px; padding: 12px 14px; margin-top: 6px; }
+.panel .fname { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink-2); word-break: break-all; margin-bottom: 8px; }
+.att { padding: 8px 0; border-top: 1px solid var(--grid); }
+.att:first-of-type { border-top: 0; }
+.att .row { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; font-size: 13px; }
+.blocks { display: grid; gap: 4px; margin-top: 8px; max-width: 560px; }
+.blk { display: grid; grid-template-columns: 64px minmax(0, 1fr) 80px; gap: 8px; align-items: center; font-size: 12px; }
+.blk .axis { position: relative; height: 12px; }
+.blk .axis::before { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--axis); }
+.blk .b { position: absolute; top: 2px; height: 8px; background: var(--s3); border-radius: 2px; min-width: 2px; }
+.blk .val { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.score { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; background: var(--surface); border: 1px solid var(--grid); border-radius: 6px; padding: 2px 8px; }
+
+/* overview */
+.grid2 { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 14px; margin-bottom: 14px; }
+.grid2 .card + .card { margin-top: 0; }
+@media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+.hist { margin-top: 12px; display: grid; gap: 8px; }
+.hrow { display: grid; grid-template-columns: 128px minmax(0, 1fr) 70px; align-items: center; gap: 10px; }
+.hrow .name { font-size: 13px; } .hrow .name small { display: block; color: var(--muted); font-size: 11px; }
+.hrow .track { height: 18px; } .hrow .fill { height: 100%; border-radius: 0 4px 4px 0; min-width: 2px; }
+.hrow .num { font-variant-numeric: tabular-nums; font-size: 13px; text-align: right; color: var(--ink-2); }
+.run { margin-top: 12px; } .run-head { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; }
+.bar { height: 10px; border-radius: 5px; background: var(--track); overflow: hidden; margin-top: 6px; }
+.bar > span { display: block; height: 100%; background: var(--accent); border-radius: 5px; }
+.runlog { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink-2); white-space: pre-wrap; margin: 12px 0 0; }
+.explain { font-size: 13px; color: var(--ink-2); margin: 6px 0 0; padding-left: 18px; } .explain li { margin: 4px 0; }
+.err { color: var(--critical); margin-bottom: 12px; }
+.loading { color: var(--muted); padding: 40px 0; text-align: center; }
+/* actions */
+.btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--axis); background: var(--surface); color: var(--ink);
+  border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 13px; white-space: nowrap; }
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.sm { padding: 3px 8px; font-size: 12px; border-radius: 6px; }
+.btn svg { width: 14px; height: 14px; }
+.btn:disabled { opacity: .5; cursor: default; }
+.hero .btn { background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.22); color: #fff; }
+.hero .btn:hover { background: rgba(255,255,255,.2); }
+.hero .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.ep-actions { display: flex; gap: 6px; opacity: .55; }
+.ep:hover .ep-actions, .ep-actions:focus-within { opacity: 1; }
+.ep-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.ep-head .et { margin-right: auto; }
+.season-actions { display: flex; gap: 6px; padding: 0 16px 10px; }
+.panel .pact { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+dialog { border: 1px solid var(--grid); border-radius: 14px; padding: 0; background: var(--surface); color: var(--ink); width: min(520px, calc(100vw - 32px)); box-shadow: 0 10px 40px rgba(0,0,0,.3); }
+dialog::backdrop { background: rgba(0,0,0,.45); }
+dialog form { padding: 18px 20px; }
+dialog h3 { margin: 0 0 2px; font-size: 17px; }
+dialog .target { color: var(--ink-2); font-size: 13px; margin-bottom: 14px; }
+dialog fieldset { border: 1px solid var(--grid); border-radius: 10px; padding: 10px 12px; margin: 0 0 12px; }
+dialog legend { font-size: 12px; color: var(--ink-2); padding: 0 4px; }
+dialog label { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 14px; cursor: pointer; }
+dialog .hint { font-size: 12px; color: var(--muted); margin: 2px 0 0 24px; }
+dialog .note { font-size: 12px; color: var(--ink-2); background: var(--page); border-radius: 8px; padding: 8px 10px; margin-bottom: 14px; }
+dialog .row { display: flex; justify-content: flex-end; gap: 8px; }
+dialog .derr { color: var(--critical); font-size: 13px; margin-bottom: 10px; }
+.jobbar { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.job { background: var(--surface); border: 1px solid var(--grid); border-radius: 10px; padding: 10px 14px; box-shadow: var(--shadow); }
+.job .jh { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; font-size: 13px; }
+.job .jh b { font-size: 14px; }
+.job .bar { margin-top: 8px; }
+.job details { margin-top: 8px; font-size: 12px; }
+.job summary { cursor: pointer; color: var(--ink-2); }
+.job .task { display: grid; grid-template-columns: 18px minmax(0, 220px) 52px minmax(0, 1fr); gap: 8px; padding: 4px 0; border-top: 1px solid var(--grid); align-items: center; }
+.job .task:first-of-type { border-top: 0; }
+.spin { width: 14px; height: 14px; border: 2px solid var(--track); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; display: inline-block; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.qlink { font-size: 13px; color: var(--ink-2); display: inline-flex; gap: 6px; align-items: center; }
+.qlink:hover { color: var(--ink); }
+#toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(20px); background: var(--ink); color: var(--page);
+  padding: 10px 16px; border-radius: 8px; font-size: 13px; opacity: 0; transition: all .2s; z-index: 30; pointer-events: none; }
+#toast.on { opacity: 1; transform: translateX(-50%); }
+#tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--page); font-size: 12px; padding: 6px 8px;
+  border-radius: 6px; max-width: 320px; opacity: 0; transition: opacity .1s; z-index: 20; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="side">
+    <div class="brand"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15h4M13 15h4M7 11h10"/></svg>alass Sync</div>
+    <nav class="nav">
+      <a href="#/series" data-nav="series"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="m17 2-5 5-5-5"/></svg>Series</a>
+      <a href="#/movies" data-nav="movies"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="M7 3v18M17 3v18M2 9h5M2 15h5M17 9h5M17 15h5"/></svg>Movies</a>
+      <a href="#/queue" data-nav="queue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>Queue</a>
+      <a href="#/activity" data-nav="activity"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>Activity</a>
+      <a href="#/overview" data-nav="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 16V9M12 16V5M17 16v-4"/></svg>Overview</a>
+    </nav>
+    <div class="foot"><span class="dot" id="liveDot"></span><span id="liveText">…</span></div>
+  </aside>
+  <div>
+    <div class="top">
+      <h1 id="pageTitle">Series</h1>
+      <a class="qlink" href="#/queue" id="qlink" hidden></a>
+      <div class="seg" id="fInst" role="group" aria-label="Library">
+        <button data-v="1080p" aria-pressed="true">1080p</button><button data-v="4K" aria-pressed="false">4K</button><button data-v="Anime" aria-pressed="false">Anime</button>
+      </div>
+    </div>
+    <div class="content" id="view"><div class="loading">Loading…</div></div>
+  </div>
+</div>
+<div id="tip" role="tooltip"></div>
+<div id="toast" role="status"></div>
+<dialog id="dlg"><form method="dialog" id="dlgForm"></form></dialog>
+
+<script>
+const STATUS = {
+  OK: { label: "Synced", icon: "✓", color: "var(--good)" },
+  RESTORED: { label: "Restored", icon: "↺", color: "var(--warning)" },
+  REJECT: { label: "Rejected", icon: "!", color: "var(--serious)" },
+  FAIL: { label: "Failed", icon: "×", color: "var(--critical)" },
+  PENDING: { label: "Queued", icon: "…", color: "var(--queued)" },
+  NONE: { label: "Not processed", icon: "–", color: "var(--none)" },
+};
+const ORDER = ["OK", "RESTORED", "REJECT", "FAIL", "PENDING", "NONE"];
+const BUCKETS = [
+  { name: "Already in sync", hint: "under 0.1 s", max: 0.1, color: "var(--s1)" },
+  { name: "Small nudge", hint: "0.1–0.5 s", max: 0.5, color: "var(--s2)" },
+  { name: "Noticeable fix", hint: "0.5–2 s", max: 2, color: "var(--s3)" },
+  { name: "Big fix", hint: "2–10 s", max: 10, color: "var(--s4)" },
+  { name: "Major fix", hint: "10–60 s", max: Infinity, color: "var(--s5)" },
+];
+
+const store = {
+  get(k, d) { try { return localStorage.getItem("alass." + k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("alass." + k, v); } catch {} },
+};
+const S = {
+  inst: store.get("inst", "1080p"), view: store.get("view", "posters"), filter: store.get("filter", "subs"),
+  sort: store.get("sort", "title"), q: "", open: new Set(), seasons: {}, lib: {}, timer: null,
+};
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtShift = s => s == null ? "—" : s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(1)} s`;
+const fmtSigned = s => (s < 0 ? "−" : "+") + fmtShift(Math.abs(s));
+const fmtDur = s => s == null ? "—" : s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+const pct = (a, b) => b ? Math.round(a / b * 100) : 0;
+const median = a => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+const ic = st => `<i class="ic ic-${st}" aria-hidden="true">${STATUS[st].icon}</i>`;
+const badge = st => `<span class="badge">${ic(st)}${STATUS[st].label}</span>`;
+const imgUrl = (art, kind, inst, id) => `${art}?inst=${encodeURIComponent(inst)}&kind=${kind}&id=${id}`;
+const api = async path => { const r = await fetch(path, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); return r.json(); };
+
+function refLabel(r) {
+  // "embedded(0.14s)" / "en(0.14s)" from the new hook, "embedded(audio-checked)" etc. from the earlier one
+  const [kind, extra] = r.replace(")", "").split("(");
+  const what = { embedded: "aligned to the built-in English track", en: "aligned to the English subtitle", audio: "aligned to the audio" }[kind] || `reference: ${kind}`;
+  if (/^[0-9.]+s$/.test(extra || "")) return `${what} (that reference is within ${extra} of the speech)`;
+  return what + ({ "audio-checked": " (checked against the audio)", "en-agrees": " (confirmed by the English subtitle)" }[extra] || "");
+}
+function methodLabel(a) {
+  if (a.kept === "asr") {
+    if (!a.ref || a.ref === "words") return "re-timed line by line from a speech transcript of the video";
+    if (a.ref === "transcript") return "aligned to the speech transcript of the video";
+    const [kind] = a.ref.replace(")", "").split("(");
+    return `aligned to the ${kind === "embedded" ? "built-in English track" : kind === "en" ? "English subtitle" : kind + " subtitle"}, re-timed from a speech transcript`;
+  }
+  if (a.kept === "ref") return a.ref ? refLabel(a.ref) : "aligned to a reference subtitle";
+  return { ffsync: "corrected as a whole by ffsubsync", audio: "aligned section by section to the audio", orig: "already in sync, left as it was" }[a.kept] || (a.ref ? refLabel(a.ref) : "");
+}
+function outbar(counts, total) {
+  if (!total) return `<div class="outbar"></div>`;
+  return `<div class="outbar">${ORDER.filter(s => counts[s]).map(s =>
+    `<span style="flex:${counts[s]};background:${STATUS[s].color}" data-tip="${esc(`${STATUS[s].label}: ${counts[s]}`)}"></span>`).join("")}</div>`;
+}
+function legend(counts) {
+  return `<div class="legend">${ORDER.filter(s => counts[s]).map(s => `<span class="badge">${ic(s)}${STATUS[s].label} ${counts[s]}</span>`).join("")}</div>`;
+}
+const issues = c => c.REJECT + c.FAIL + c.RESTORED;
+
+// tooltip
+const tip = $("tip");
+document.addEventListener("mousemove", e => {
+  const t = e.target.closest("[data-tip]");
+  if (!t) { tip.style.opacity = 0; return; }
+  tip.innerHTML = t.dataset.tip;
+  tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + "px";
+  tip.style.top = Math.min(e.clientY + 14, innerHeight - tip.offsetHeight - 8) + "px";
+  tip.style.opacity = 1;
+});
+
+// library switch
+function syncInstButtons() { for (const b of $("fInst").children) b.setAttribute("aria-pressed", b.dataset.v === S.inst); }
+$("fInst").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  S.inst = b.dataset.v; store.set("inst", S.inst); syncInstButtons();
+  const [page] = route();
+  if (page === "series" || page === "movies") { location.hash = `#/${page}`; render(true); } else render(true);
+});
+
+function route() { return (location.hash.replace(/^#\/?/, "") || "series").split("/"); }
+
+async function render(fresh) {
+  clearTimeout(S.timer);
+  const [page, inst, id] = route();
+  for (const a of document.querySelectorAll("[data-nav]")) a.classList.toggle("on", a.dataset.nav === page);
+  if (inst && inst !== S.inst && ["1080p", "4K", "Anime"].includes(inst)) { S.inst = inst; store.set("inst", inst); }
+  syncInstButtons();
+  const view = $("view");
+  if (fresh) view.innerHTML = `<div class="loading">Loading…</div>`;
+  try {
+    if ((page === "series" || page === "movies") && id) await renderItem(page, S.inst, +id);
+    else if (page === "series" || page === "movies") await renderLibrary(page);
+    else if (page === "activity") await renderActivity();
+    else if (page === "queue") await renderQueue();
+    else await renderOverview();
+  } catch (e) {
+    view.innerHTML = `<div class="err">Couldn't load data from the dashboard server (${esc(e.message)}).</div>`;
+  }
+  // refresh faster while a job for this page is running
+  const busy = page === "queue" || (id && S.item?.jobs?.length);
+  S.timer = setTimeout(() => { if (document.hidden) S.timer = 0; else render(false); }, busy ? 5000 : page === "activity" || page === "overview" ? 30000 : 60000);
+}
+addEventListener("hashchange", () => { S.open.clear(); render(true); scrollTo(0, 0); });
+
+// ---------- library ----------
+async function renderLibrary(kind) {
+  $("pageTitle").textContent = kind === "series" ? "Series" : "Movies";
+  const data = await api(`api/library?inst=${encodeURIComponent(S.inst)}&kind=${kind}`);
+  S.lib[kind] = data;
+  const view = $("view");
+  if (!view.querySelector(".libwrap") || view.dataset.kind !== kind) {
+    view.dataset.kind = kind;
+    view.innerHTML = `<div class="libwrap">
+      <div class="toolbar">
+        <input type="search" id="q" placeholder="Search ${kind}" value="${esc(S.q)}">
+        <select id="filter" aria-label="Filter">
+          <option value="all">All</option><option value="subs">Has subtitles</option><option value="issues">Needs a look</option>
+          <option value="queued">Still queued</option><option value="done">Fully processed</option><option value="nosubs">No subtitle files</option>
+        </select>
+        <select id="sort" aria-label="Sort">
+          <option value="title">Title</option><option value="subs">Most subtitles</option><option value="last">Latest result</option><option value="issues">Most issues</option>
+        </select>
+        <span class="grow"></span><span class="count" id="libCount"></span>
+        <div class="seg" id="viewSeg" role="group" aria-label="View"><button data-v="posters">Posters</button><button data-v="table">Table</button></div>
+      </div>
+      <div id="libErr"></div><div id="libBody"></div></div>`;
+    $("filter").value = S.filter; $("sort").value = S.sort;
+    $("q").oninput = e => { S.q = e.target.value; drawLibrary(kind); };
+    $("filter").onchange = e => { S.filter = e.target.value; store.set("filter", S.filter); drawLibrary(kind); };
+    $("sort").onchange = e => { S.sort = e.target.value; store.set("sort", S.sort); drawLibrary(kind); };
+    $("viewSeg").onclick = e => { const b = e.target.closest("button"); if (!b) return; S.view = b.dataset.v; store.set("view", S.view); drawLibrary(kind); };
+  }
+  drawLibrary(kind);
+}
+
+function drawLibrary(kind) {
+  const data = S.lib[kind];
+  for (const b of $("viewSeg").children) b.setAttribute("aria-pressed", b.dataset.v === S.view);
+  $("libErr").innerHTML = data.error ? `<div class="err">${esc(data.error)}</div>` : "";
+  const q = S.q.trim().toLowerCase();
+  let items = data.items.filter(it => !q || it.title.toLowerCase().includes(q));
+  const f = {
+    all: () => true, subs: it => it.subs > 0, issues: it => issues(it.counts) > 0, queued: it => it.counts.PENDING > 0,
+    done: it => it.subs > 0 && !it.counts.PENDING && !it.counts.NONE, nosubs: it => it.subs === 0,
+  }[S.filter] || (() => true);
+  items = items.filter(f);
+  const by = {
+    title: (a, b) => a.sortTitle.localeCompare(b.sortTitle),
+    subs: (a, b) => b.subs - a.subs || a.sortTitle.localeCompare(b.sortTitle),
+    last: (a, b) => (b.last || "").localeCompare(a.last || "") || a.sortTitle.localeCompare(b.sortTitle),
+    issues: (a, b) => issues(b.counts) - issues(a.counts) || b.subs - a.subs,
+  }[S.sort];
+  items.sort(by);
+  $("libCount").textContent = `${items.length} of ${data.items.length} ${kind}`;
+  const link = it => `#/${kind}/${encodeURIComponent(S.inst)}/${it.id}`;
+  const meta = it => {
+    if (!it.subs) return "No subtitle files";
+    const c = it.counts, done = c.OK + c.RESTORED;
+    return c.PENDING ? `${it.subs} subs · ${c.PENDING} queued` : `${it.subs} subs · ${pct(done, it.subs)}% synced`;
+  };
+  if (!items.length) { $("libBody").innerHTML = `<div class="loading">Nothing matches.</div>`; return; }
+  if (S.view === "table") {
+    $("libBody").innerHTML = `<div class="card scroll"><table><thead><tr><th>Title</th><th class="num">Subtitles</th><th class="num">Synced</th>
+      <th class="num">Queued</th><th class="num">Rejected</th><th class="num">Failed</th><th class="num">Typical shift</th><th>Latest result</th><th style="width:150px">Outcome</th></tr></thead><tbody>` +
+      items.map(it => `<tr class="link" data-href="${link(it)}"><td><b>${esc(it.title)}</b> <span class="muted">${it.year || ""}</span></td>
+        <td class="num">${it.subs || "—"}</td><td class="num">${it.counts.OK || ""}</td><td class="num">${it.counts.PENDING || ""}</td>
+        <td class="num">${it.counts.REJECT || ""}</td><td class="num">${it.counts.FAIL || ""}</td><td class="num">${fmtShift(it.median_shift)}</td>
+        <td class="muted">${it.last ? it.last.slice(5, 16) : "—"}</td><td>${outbar(it.counts, it.subs)}</td></tr>`).join("") + `</tbody></table></div>`;
+    for (const tr of $("libBody").querySelectorAll("tr.link")) tr.onclick = () => location.hash = tr.dataset.href;
+    return;
+  }
+  $("libBody").innerHTML = `<div class="posters">` + items.map(it => {
+    const c = it.counts, flags = ["REJECT", "FAIL"].filter(s => c[s]).map(s =>
+      `<span data-tip="${esc(`${c[s]} ${STATUS[s].label.toLowerCase()}`)}">${ic(s)}</span>`).join("");
+    return `<a class="poster${it.subs ? "" : " empty"}" href="${link(it)}">
+      <div class="img"><div class="ph">${esc(it.title)}</div>
+        <img loading="lazy" alt="" src="${imgUrl("poster", kind, S.inst, it.id)}" onerror="this.remove()">
+        <div class="flag">${flags}</div></div>
+      ${outbar(c, it.subs)}
+      <div class="cap"><div class="t" title="${esc(it.title)}">${esc(it.title)}</div><div class="m">${meta(it)}</div></div></a>`;
+  }).join("") + `</div>`;
+}
+
+// ---------- item ----------
+async function renderItem(kind, inst, id, reuse) {
+  const d = reuse && S.item ? S.item : await api(`api/item?inst=${encodeURIComponent(inst)}&kind=${kind}&id=${id}`);
+  S.item = d;
+  const view = $("view");
+  if (!d.item) { view.innerHTML = `<div class="err">${esc(d.error || "Not found")}</div>`; return; }
+  const it = d.item, sm = d.summary, c = sm.counts;
+  $("pageTitle").textContent = it.title;
+  const bySub = new Map(d.subs.map(s => [s.path, s]));
+  const stat = (st) => c[st] ? `<span class="chip">${ic(st)}<b>${c[st]}</b> ${STATUS[st].label.toLowerCase()}</span>` : "";
+  const shifts = d.subs.filter(s => s.status === "OK").map(s => s.history.at(-1).shift).filter(x => x != null);
+  let html = `<a class="back" href="#/${kind}">← All ${kind}</a>
+    <div class="hero"><div class="bg" style="background-image:url('${imgUrl("fanart", kind, inst, id)}')"></div><div class="in">
+      <div class="pimg"><img alt="" src="${imgUrl("poster", kind, inst, id)}" onerror="this.remove()"></div>
+      <div style="min-width:0;flex:1"><h2>${esc(it.title)}</h2>
+        <div class="meta">${[it.year, it.network, inst + " library", it.status && kind === "series" ? it.status : ""].filter(Boolean).map(esc).join(" · ")}</div>
+        <div class="ov">${esc(it.overview)}</div>
+        <div class="stats"><span class="chip"><b>${sm.subs}</b> subtitle files</span>${ORDER.map(stat).join("")}
+          ${shifts.length ? `<span class="chip">typical shift <b>${fmtShift(median(shifts))}</b></span>` : ""}</div>
+        ${sm.subs ? outbar(c, sm.subs) : ""}
+        <div class="actions">${actBtn("download", { label: kind === "series" ? "whole show" : "movie" }, "Download subtitles…")}
+          ${actBtn("resync", { label: kind === "series" ? "whole show" : "movie" }, "Resync with alass…")}</div>
+      </div></div></div>`;
+  if (d.error) html += `<div class="err">${esc(d.error)}</div>`;
+  if (d.jobs.length) html += `<div class="jobbar">${d.jobs.map(jobCard).join("")}</div>`;
+  if (!d.subs.length) html += `<div class="card"><h2>No subtitle files</h2><div class="sub">There are no external subtitle files next to this ${kind === "series" ? "show's episodes" : "movie"}, so alass has nothing to re-time. Embedded subtitle tracks aren't touched.</div></div>`;
+
+  if (kind === "series" && d.subs.length) {
+    const used = new Set();
+    const seasons = new Map();
+    for (const e of d.episodes) {
+      const subs = d.subs.filter(s => s.base === e.base);
+      subs.forEach(s => used.add(s.path));
+      if (!seasons.has(e.season)) seasons.set(e.season, []);
+      seasons.get(e.season).push({ ...e, subs });
+    }
+    const orphans = d.subs.filter(s => !used.has(s.path));
+    const key = `${inst}/${id}`;
+    if (!S.seasons[key]) {
+      // open seasons that need a look; otherwise the latest one
+      const need = [...seasons].filter(([, eps]) => eps.some(e => e.subs.some(s => ["REJECT", "FAIL", "RESTORED"].includes(s.status)))).map(([n]) => n);
+      S.seasons[key] = new Set(need.length ? need : [Math.max(...seasons.keys())]);
+    }
+    for (const [n, eps] of [...seasons].sort((a, b) => b[0] - a[0])) {
+      const sc = Object.fromEntries(ORDER.map(s => [s, 0])); let total = 0;
+      for (const e of eps) for (const s of e.subs) { sc[s.status]++; total++; }
+      const open = S.seasons[key].has(n);
+      html += `<div class="season${open ? " open" : ""}" data-season="${n}"><button aria-expanded="${open}">
+        <span class="chev">▶</span><span class="name">${n === 0 ? "Specials" : `Season ${n}`}</span>
+        <span class="muted">${eps.length} episodes · ${total} subtitles</span>
+        <span style="display:flex;gap:4px">${["REJECT", "FAIL", "RESTORED"].filter(s => sc[s]).map(s => `<span class="badge" data-tip="${STATUS[s].label}">${ic(s)}${sc[s]}</span>`).join("")}</span>
+        ${outbar(sc, total)}</button><div class="eps">
+        <div class="season-actions" style="padding-top:10px">${actBtn("download", { season: n, label: n === 0 ? "Specials" : `Season ${n}` }, "Download season…", true)}
+          ${actBtn("resync", { season: n, label: n === 0 ? "Specials" : `Season ${n}` }, "Resync season…", true)}</div>` +
+        eps.map(e => `<div class="ep"><div class="no">${e.number}</div><div>
+          <div class="ep-head"><div class="et">${esc(e.title)}<span class="ad">${e.airDate || ""}</span></div>
+            <div class="ep-actions">${actBtn("download", { ep: e.episodeId, label: `S${String(n).padStart(2, "0")}E${String(e.number).padStart(2, "0")} ${e.title}` }, "Download", true)}
+            ${e.subs.length ? actBtn("resync", { ep: e.episodeId, label: `S${String(n).padStart(2, "0")}E${String(e.number).padStart(2, "0")} ${e.title}` }, "Resync", true) : ""}</div></div>
+          ${e.subs.length ? `<div class="chips">${e.subs.map(chip).join("")}</div>` : `<div class="nosubs">No subtitle files</div>`}
+          ${e.subs.filter(s => S.open.has(s.path)).map(panel).join("")}</div></div>`).join("") + `</div></div>`;
+    }
+    if (orphans.length) html += `<div class="card"><h2>Other subtitle files</h2><div class="sub">Files in this show's folder that don't match an episode file.</div>
+      <div class="chips">${orphans.map(chip).join("")}</div>${orphans.filter(s => S.open.has(s.path)).map(panel).join("")}</div>`;
+  } else if (d.subs.length) {
+    html += `<div class="card"><h2>Subtitle files</h2><div class="sub">Click a language to see what alass did.</div>
+      <div class="chips" style="margin-top:10px">${d.subs.map(chip).join("")}</div>${d.subs.filter(s => S.open.has(s.path)).map(panel).join("")}</div>`;
+  }
+  html += explainer();
+  view.innerHTML = html;
+
+  view.querySelectorAll(".schip").forEach(b => b.onclick = () => {
+    const p = b.dataset.path; S.open.has(p) ? S.open.delete(p) : S.open.add(p); renderItem(kind, inst, id, true);
+  });
+  view.querySelectorAll("[data-act]").forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    openDialog({ action: b.dataset.act, season: b.dataset.season, ep: b.dataset.ep, path: b.dataset.path, label: b.dataset.label, kind, inst, id });
+  });
+  view.querySelectorAll(".season > button").forEach(b => b.onclick = () => {
+    const n = +b.parentElement.dataset.season, set = S.seasons[`${inst}/${id}`];
+    set.has(n) ? set.delete(n) : set.add(n);
+    b.parentElement.classList.toggle("open"); b.setAttribute("aria-expanded", set.has(n));
+  });
+}
+
+function chip(s) {
+  const h = s.history.at(-1);
+  const v = s.status === "OK" ? fmtShift(h.shift) : s.status === "REJECT" ? "rejected" : s.status === "FAIL" ? "failed"
+    : s.status === "RESTORED" ? "restored" : s.status === "PENDING" ? "queued" : "not processed";
+  return `<button class="schip" data-path="${esc(s.path)}" aria-expanded="${S.open.has(s.path)}"
+    data-tip="${esc(`${STATUS[s.status].label}${h && h.shift != null ? ` · largest shift ${fmtShift(h.shift)}` : ""}<br>${h ? h.ts : ""}`)}">
+    ${ic(s.status)}<span class="lang">${esc(s.lang)}</span><span class="v">${v}</span></button>`;
+}
+
+function panel(s) {
+  const pact = `<div class="pact">${actBtn("download", { path: s.path, label: s.name }, "Replace this subtitle…", true)}
+    ${actBtn("resync", { path: s.path, label: s.name }, "Resync this file…", true)}</div>`;
+  let html = `<div class="panel"><div class="fname">${esc(s.name)}</div>`;
+  if (!s.history.length) {
+    html += s.status === "PENDING"
+      ? `<div class="sub">${badge("PENDING")} Waiting its turn in the library re-sync run.</div>`
+      : `<div class="sub">${badge("NONE")} alass hasn't run on this file yet.</div>`;
+    return html + pact + `</div>`;
+  }
+  html += [...s.history].reverse().map((a, i) => {
+    const lim = Math.max(1, ...a.shifts.map(Math.abs));
+    const blocks = a.shifts.length ? `<div class="blocks">${a.shifts.map((x, j) => {
+      const w = Math.abs(x) / lim * 50;
+      return `<div class="blk"><span class="muted">Block ${j + 1}</span><div class="axis" data-tip="${esc(`${x < 0 ? "Moved earlier" : "Moved later"} by ${fmtShift(Math.abs(x))}`)}">
+        <div class="b" style="${x < 0 ? `right:50%` : `left:50%`};width:${w}%"></div></div><span class="val">${fmtSigned(x)}</span></div>`;
+    }).join("")}</div>` : "";
+    const sc = a.score ? `<span class="score" data-tip="ffsubsync speech-alignment score, higher is better">Score ${a.score.before.toFixed(0)} → <b>${a.score.after.toFixed(0)}</b></span>` : "";
+    return `<div class="att"><div class="row">${badge(a.status)}<span class="muted">${a.ts}${i ? " · earlier run" : ""}</span>
+      ${a.took != null ? `<span>took ${fmtDur(a.took)}</span>` : ""}${a.shift != null ? `<span>largest shift <b>${fmtShift(a.shift)}</b></span>` : ""}
+      ${a.err != null ? `<span data-tip="${a.kept === "asr" ? "typical distance from the moment each line is spoken, from a speech transcript" : "typical distance from the speech, measured with ffsubsync in ~8-minute sections"}">${a.bad ? "typically" : "within"} <b>${a.err.toFixed(2)} s</b> of the speech${a.was != null ? ` (was ${a.was.toFixed(2)} s)` : ""}</span>` : ""}
+      ${a.bad ? `<span data-tip="sections more than 1 s off; music, action or credits can make a section impossible to measure in any version">${a.bad[0]} of ${a.bad[1]} sections off</span>` : ""}
+      ${methodLabel(a) ? `<span>${esc(methodLabel(a))}</span>` : ""}${a.fps ? `<span data-tip="reference fps / subtitle fps">frame rate corrected <b>${esc(a.fps)}</b></span>` : ""}
+      ${a.shifts.length > 1 ? `<span>${a.shifts.length} blocks re-timed separately</span>` : ""}${sc}
+      ${a.reason ? `<span class="muted">${esc(a.reason)}</span>` : ""}</div>${blocks}
+      ${a.shifts.length ? `<div class="muted" style="font-size:11px;margin-top:4px">${a.status === "OK" ? "Shifts applied" : "Shifts alass proposed (not applied)"} · − earlier, + later</div>` : ""}</div>`;
+  }).join("");
+  return html + pact + `</div>`;
+}
+
+// ---------- actions ----------
+const ICONS = {
+  download: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>`,
+  resync: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 1-15.5 6.2M3 12a9 9 0 0 1 15.5-6.2"/><path d="M21 4v5h-5M3 20v-5h5"/></svg>`,
+};
+function actBtn(action, o, text, small) {
+  const attrs = Object.entries({ season: o.season, ep: o.ep, path: o.path, label: o.label }).filter(([, v]) => v != null)
+    .map(([k, v]) => `data-${k}="${esc(v)}"`).join(" ");
+  return `<button type="button" class="btn${small ? " sm" : ""}" data-act="${action}" ${attrs}>${ICONS[action]}${esc(text)}</button>`;
+}
+let langNames;
+try { langNames = new Intl.DisplayNames(["en"], { type: "language" }); } catch { langNames = null; }
+const langName = c => { try { return langNames?.of(c) || c; } catch { return c; } };
+
+function openDialog(o) {
+  const d = S.item, dlg = $("dlg"), form = $("dlgForm");
+  const isDl = o.action === "download";
+  const single = !!o.path;
+  const profile = d.profile || [];
+  const langList = profile.map(p => `${langName(p.code)}${p.hi ? " HI" : ""}`).join(", ");
+  form.innerHTML = `<h3>${isDl ? (single ? "Replace subtitle" : "Download subtitles") : (single ? "Resync subtitle" : "Resync with alass")}</h3>
+    <div class="target">${esc(d.item.title)} · ${esc(o.label)}</div>
+    ${single ? "" : `<fieldset><legend>Languages</legend>
+      <label><input type="checkbox" name="all" checked> All languages in the Bazarr profile</label>
+      <div class="hint">${esc(langList || "No profile found for this item")}</div>
+      ${profile.map(p => `<label><input type="checkbox" name="lang" value="${esc(p.code)}" checked disabled> ${esc(langName(p.code))} <span class="muted">${esc(p.code)}${p.hi ? " · HI" : ""}</span></label>`).join("")}
+    </fieldset>`}
+    ${isDl ? `<div class="note">If a subtitle in that language already exists, Bazarr blacklists it, deletes it and downloads the next best match.
+      If there isn't one yet, Bazarr searches for it. alass re-times every new download automatically. A copy of each replaced file is kept in <code>tools/backups</code>.</div>`
+      : `<div class="note">The file is re-timed the same way as after every download. Several versions are tried: aligned to an English reference
+        (the built-in track or the English subtitle, used only if it measures within 0.5 s of the speech), corrected as a whole by ffsubsync, and aligned to the audio.
+        Each version, and the current file, is measured against the speech in roughly 8-minute sections, and the one with the smallest error is kept.
+        A version is never used if a block moves by a minute or more or the line count changes; the previous file goes to <code>tools/backups</code>.</div>`}
+    <div class="derr" id="derr"></div>
+    <div class="row"><button class="btn" value="cancel">Cancel</button><button class="btn primary" id="dlgGo" value="go">${isDl ? (single ? "Replace" : "Download") : "Resync"}</button></div>`;
+  const all = form.querySelector("[name=all]");
+  if (all) all.onchange = () => form.querySelectorAll("[name=lang]").forEach(c => { c.disabled = all.checked; c.checked = true; });
+  $("dlgGo").onclick = async e => {
+    e.preventDefault();
+    const langs = single ? null : all.checked ? ["*"] : [...form.querySelectorAll("[name=lang]:checked")].map(c => c.value);
+    if (langs && !langs.length) { $("derr").textContent = "Pick at least one language."; return; }
+    const body = { action: o.action, inst: o.inst, kind: o.kind, id: o.id, langs, scopeLabel: o.label,
+      season: o.season != null ? +o.season : null, episodes: o.ep ? [+o.ep] : null, path: o.path || null,
+};
+    $("dlgGo").disabled = true;
+    try {
+      const r = await fetch("api/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || r.status);
+      dlg.close(); toast(`Started: ${j.total} ${j.total === 1 ? "task" : "tasks"} queued`);
+      renderItem(o.kind, o.inst, o.id); pollJobs();
+    } catch (err) { $("derr").textContent = err.message; $("dlgGo").disabled = false; }
+  };
+  dlg.showModal();
+}
+
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("on"); setTimeout(() => t.classList.remove("on"), 3000); }
+
+const TASK_STATUS = {
+  queued: ["…", "var(--queued)", "Queued"], running: [null, null, "Working"], OK: ["✓", "var(--good)", "Done"],
+  REJECT: ["!", "var(--serious)", "Rejected"], FAIL: ["×", "var(--critical)", "Failed"],
+  missing: ["!", "var(--serious)", "Nothing found"], none: ["–", "var(--none)", "Nothing found"],
+};
+function taskIcon(st) {
+  if (st === "running") return `<span class="spin" aria-label="Working"></span>`;
+  const [i, c] = TASK_STATUS[st] || ["?", "var(--none)"];
+  return `<i class="ic" style="background:${c}" aria-hidden="true">${i}</i>`;
+}
+function jobCard(j) {
+  const what = j.action === "download" ? "Download" : "Resync";
+  const langs = j.langs.map(c => esc(c)).join(", ");
+  const running = j.status !== "done";
+  const counts = {};
+  for (const t of j.tasks) counts[t.status] = (counts[t.status] || 0) + 1;
+  const summary = Object.entries(counts).filter(([s]) => !["queued", "running"].includes(s))
+    .map(([s, n]) => `${n} ${(TASK_STATUS[s] || [, , s])[2].toLowerCase()}`).join(" · ");
+  return `<div class="job"><div class="jh">${running ? `<span class="spin"></span>` : taskIcon(counts.FAIL || counts.missing ? "missing" : "OK")}
+    <b>${what}</b><a href="#/${j.kind}/${encodeURIComponent(j.inst)}/${j.item_id}">${esc(j.title)}</a><span class="muted">${esc(j.scope)} · ${langs}</span>
+    <span style="margin-left:auto" class="muted">${j.done} / ${j.total}${summary ? ` · ${summary}` : ""}</span></div>
+    ${running ? `<div class="bar"><span style="width:${pct(j.done, j.total)}%"></span></div>` : ""}
+    <details${running && j.total <= 6 ? " open" : ""}><summary>${j.total} ${j.total === 1 ? "task" : "tasks"} · started ${j.created.slice(11, 16)}${j.finished ? ` · finished ${j.finished.slice(11, 16)}` : ""}</summary>
+      ${j.tasks.map(t => `<div class="task">${taskIcon(t.status)}<span>${esc(t.label)}</span><b>${esc(t.lang)}</b><span class="muted">${esc(t.msg || (TASK_STATUS[t.status] || [, , t.status])[2])}</span></div>`).join("")}
+    </details></div>`;
+}
+
+async function renderQueue() {
+  $("pageTitle").textContent = "Queue";
+  const jobs = await api("api/jobs");
+  $("view").innerHTML = jobs.length ? `<div class="jobbar">${jobs.map(jobCard).join("")}</div>`
+    : `<div class="card"><h2>No jobs yet</h2><div class="sub">Start one from a show or movie page with Download subtitles or Resync with alass.</div></div>`;
+}
+
+async function pollJobs() {
+  try {
+    const jobs = await api("api/jobs");
+    const active = jobs.filter(j => j.status !== "done").length;
+    const q = $("qlink");
+    q.hidden = !active;
+    q.innerHTML = active ? `<span class="spin"></span>${active} ${active === 1 ? "job" : "jobs"} running` : "";
+  } catch {}
+}
+setInterval(() => { if (!document.hidden) pollJobs(); }, 5000); pollJobs();
+addEventListener("visibilitychange", () => { if (!document.hidden) { pollJobs(); if (!S.timer) render(false); } });
+
+function explainer() {
+  return `<div class="card"><h2>What the results mean</h2><ul class="explain">
+    <li>${badge("OK")} alass matched the subtitle to speech in the audio and the result passed both checks. The original is kept in <code>tools/backups</code> for 60 days.</li>
+    <li>${badge("REJECT")} alass wanted to move part of it by a minute or more, or the line count changed. That usually means it matched the wrong scene, so the original was kept.</li>
+    <li>${badge("FAIL")} alass errored or hit the 30-minute limit, usually on very large remuxes. The original was kept.</li>
+    <li>${badge("RESTORED")} Synced before the big-shift check existed, then put back by hand.</li>
+    <li>${badge("PENDING")} Waiting in the current re-sync run. ${badge("NONE")} Not part of any run.</li>
+    <li><b>Blocks:</b> alass can re-time sections separately. Several blocks usually means the subtitle came from a cut with different ad breaks or scene lengths.</li></ul></div>`;
+}
+
+// ---------- activity ----------
+async function renderActivity() {
+  $("pageTitle").textContent = "Activity";
+  const d = await api("api/data"); live(d);
+  const rows = d.results.filter(r => r.instance === S.inst).sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, 150);
+  $("view").innerHTML = `<div class="card scroll"><h2>Latest results · ${esc(S.inst)}</h2><div class="sub">The newest 150 subtitles alass handled. Click a row to open the show or movie.</div>
+    <table style="margin-top:8px"><thead><tr><th>Time</th><th>Result</th><th>Title</th><th>Lang</th><th class="num">Largest shift</th><th class="num">Blocks</th><th class="num">Took</th><th>Note</th></tr></thead><tbody>` +
+    rows.map(r => `<tr class="${r.link ? "link" : ""}" data-href="${r.link ? `#/${r.link}` : ""}"><td class="muted">${r.ts.slice(5, 16)}</td><td>${badge(r.status)}</td>
+      <td data-tip="${esc(r.path)}"><b>${esc(r.title)}</b> ${r.ep ? `<span class="muted">${r.ep}</span>` : ""}</td><td>${esc(r.lang)}</td>
+      <td class="num">${fmtShift(r.shift)}</td><td class="num">${r.blocks || "—"}</td><td class="num">${fmtDur(r.took)}</td><td class="muted">${esc(r.reason)}</td></tr>`).join("") +
+    `</tbody></table></div>`;
+  for (const tr of $("view").querySelectorAll("tr.link")) tr.onclick = () => location.hash = tr.dataset.href;
+}
+
+// ---------- overview ----------
+function live(d) {
+  const last = d.last_activity ? new Date(d.last_activity.replace(" ", "T")).getTime() : 0;
+  const now = new Date(d.generated.replace(" ", "T")).getTime();
+  const on = now - last < 15 * 60 * 1000;
+  $("liveDot").className = "dot" + (on ? " on" : "");
+  $("liveText").textContent = on ? `Working · last ${d.last_activity.slice(11, 16)}` : "Idle";
+}
+
+async function renderOverview() {
+  $("pageTitle").textContent = "Overview";
+  const d = await api("api/data"); live(d);
+  const rows = d.results.filter(r => r.instance === S.inst);
+  const count = st => rows.filter(r => r.status === st).length;
+  const ok = rows.filter(r => r.status === "OK");
+  const shifts = ok.map(r => r.shift).filter(s => s != null), times = ok.map(r => r.took).filter(s => s != null);
+  const tiles = [
+    { label: badge("OK"), value: count("OK"), note: `${pct(count("OK"), rows.length)}% of ${rows.length} handled` },
+    { label: badge("REJECT"), value: count("REJECT"), note: "original kept" },
+    { label: badge("FAIL"), value: count("FAIL"), note: "errored or timed out" },
+    { label: badge("RESTORED"), value: count("RESTORED"), note: "put back by hand" },
+    { label: "Typical correction", value: fmtShift(median(shifts)), note: `median · ${ok.filter(r => r.shift >= 0.5).length} moved ≥ 0.5 s` },
+    { label: "Time per subtitle", value: fmtDur(Math.round(median(times) ?? 0)), note: "median, 3 at once" },
+  ];
+  const counts = BUCKETS.map(() => 0);
+  for (const s of shifts) counts[BUCKETS.findIndex(b => s < b.max)]++;
+  const maxC = Math.max(1, ...counts);
+  const runs = d.runs.filter(r => r.instance === S.inst);
+  $("view").innerHTML = `<div class="tiles">${tiles.map(t => `<div class="card tile"><div class="label">${t.label}</div><div class="value">${t.value}</div><div class="note">${t.note}</div></div>`).join("")}</div>
+    <div class="grid2">
+      <div class="card"><h2>How far alass moved each subtitle</h2><div class="sub">Largest shift applied to each synced subtitle in the ${esc(S.inst)} library. A tiny shift means it was already in sync.</div>
+        <div class="hist">${BUCKETS.map((b, i) => `<div class="hrow" data-tip="${esc(`<b>${b.name}</b> (${b.hint})<br>${counts[i]} subtitles · ${pct(counts[i], shifts.length)}% of synced`)}">
+          <div class="name">${b.name}<small>${b.hint}</small></div><div class="track"><div class="fill" style="width:${counts[i] / maxC * 100}%;background:${b.color}"></div></div>
+          <div class="num">${counts[i]} <span class="muted">${pct(counts[i], shifts.length)}%</span></div></div>`).join("")}</div></div>
+      <div class="card"><h2>Re-sync run</h2><div class="sub">Progress through the library re-sync. New downloads are synced automatically and aren't counted here.</div>
+        ${runs.map(r => {
+          const eta = r.eta_min == null ? (!r.left ? "finished" : !r.started ? "starts after 1080p" : "estimating time left…")
+            : `about ${r.eta_min >= 60 ? `${Math.floor(r.eta_min / 60)} h ${r.eta_min % 60} min` : `${r.eta_min} min`} left`;
+          return `<div class="run"><div class="run-head"><b>${r.instance}</b><span>${r.done} / ${r.total} · ${pct(r.done, r.total)}%</span></div>
+            <div class="bar"><span style="width:${pct(r.done, r.total)}%"></span></div><div class="sub" style="margin-top:4px">${r.rate} per minute lately · ${eta}</div></div>`;
+        }).join("") || `<div class="muted" style="margin-top:12px">No re-sync run for this library.</div>`}
+        <pre class="runlog">${esc(d.runlog.join("\n"))}</pre></div>
+    </div>${explainer()}`;
+}
+
+api("api/data").then(live).catch(() => {});
+render(true);
+</script>
+</body>
+</html>
