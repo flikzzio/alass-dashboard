@@ -63,8 +63,11 @@ pub struct Report {
     pub status: Status,
     /// transcript, reference, offset or audio; absent when the subtitle was kept.
     pub method: Option<&'static str>,
-    /// Typical distance from the speech after the sync, in seconds.
+    /// Typical distance after the sync in seconds, from the speech or, with `reference_error`, from another subtitle.
     pub error: f64,
+    /// How far that other subtitle is from the speech.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_error: Option<f64>,
     /// The same before it. With a transcript this is how far the lines moved.
     pub was: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +80,8 @@ pub struct Report {
     pub speed: Option<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub audio_delay: f64,
+    /// Where the last line ends, in seconds.
+    pub length: f64,
     /// Seconds into the video and how far the lines from there on moved.
     pub moves: Vec<(f64, f64)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -84,6 +89,20 @@ pub struct Report {
     /// The new times, unless the subtitle was kept.
     #[serde(skip)]
     pub cues: Option<Vec<Cue>>,
+}
+
+impl Report {
+    /// The distance in words, and what it was measured against.
+    pub fn distance(&self) -> String {
+        distance(self.error, self.reference_error)
+    }
+}
+
+pub fn distance(error: f64, reference_error: Option<f64>) -> String {
+    match reference_error {
+        Some(e) => format!("{error:.2} s from a subtitle that is {e:.2} s from the speech"),
+        None => format!("{error:.2} s from the speech"),
+    }
 }
 
 fn is_zero(x: &f64) -> bool {
@@ -220,19 +239,19 @@ impl Job<'_> {
 
         if base_language(&self.name.language) == base_language(&spoken) {
             if let Some(m) = self.match_words(&transcript, &as_cues, self.cues)? {
-                return Ok(Some(self.transcript_report(m, "words".into())));
+                return Ok(Some(self.transcript_report(m, "words".into(), None)));
             }
             self.ctx.note("Too few lines match the spoken words");
             if self.name.language == spoken {
                 return Ok(None);
             }
         }
-        let (reference, label) = self.spoken_reference(&spoken, &transcript, &as_cues)?;
+        let (reference, label, off) = self.spoken_reference(&spoken, &transcript, &as_cues)?;
         let found = self.match_reference(&reference)?;
         if found.is_none() {
             self.ctx.note(format!("Too few lines match the reference ({label})"));
         }
-        Ok(found.map(|m| self.transcript_report(m, label)))
+        Ok(found.map(|m| self.transcript_report(m, label, off)))
     }
 
     fn transcript(&self) -> Result<Option<(String, Vec<Word>)>> {
@@ -276,7 +295,12 @@ impl Job<'_> {
     }
 
     /// The best subtitle in the spoken language once re-timed, or else the transcript itself.
-    fn spoken_reference(&self, spoken: &str, transcript: &[Word], as_cues: &[Cue]) -> Result<(Vec<Cue>, String)> {
+    fn spoken_reference(
+        &self,
+        spoken: &str,
+        transcript: &[Word],
+        as_cues: &[Cue],
+    ) -> Result<(Vec<Cue>, String, Option<f64>)> {
         let mut found: Vec<(String, Vec<Cue>)> = self
             .beside_video(spoken)
             .into_iter()
@@ -298,9 +322,9 @@ impl Job<'_> {
         Ok(match best {
             Some((err, cues, label)) => {
                 self.ctx.note(format!("Reference: {label}, {err:.2} s from the speech"));
-                (cues, label)
+                (cues, label, Some(err))
             }
-            None => (as_cues.to_vec(), "transcript".into()),
+            None => (as_cues.to_vec(), "transcript".into(), None),
         })
     }
 
@@ -324,7 +348,7 @@ impl Job<'_> {
         Ok(good.then(|| Matched { cues: srt::shifted(&a.cues, |i| fix.shifts[i]), fix, speed: a.ratio }))
     }
 
-    fn transcript_report(&self, m: Matched, reference: String) -> Report {
+    fn transcript_report(&self, m: Matched, reference: String, reference_error: Option<f64>) -> Report {
         let moved: Vec<f64> =
             self.cues.iter().zip(&m.cues).map(|(a, b)| (b.start - a.start).abs() as f64 / 1000.0).collect();
         let still = moved.iter().all(|d| *d < 0.1);
@@ -332,12 +356,14 @@ impl Job<'_> {
             status: if still { Status::InSync } else { Status::Synced },
             method: (!still).then_some("transcript"),
             error: m.fix.err,
+            reference_error,
             was: round2(median(moved)),
             matched: Some((m.fix.matched, m.fix.total)),
             sections: None,
             reference: Some(reference),
             speed: m.speed,
             audio_delay: self.media.delay,
+            length: self.cues.iter().map(Cue::end_secs).fold(0.0, f64::max),
             moves: if still { Vec::new() } else { moves(self.cues, &m.cues) },
             tried: Vec::new(),
             cues: (!still).then_some(m.cues),
@@ -410,12 +436,14 @@ impl Job<'_> {
             status,
             method: synced.then_some(best.method),
             error: after.median,
+            reference_error: None,
             was: before.median,
             matched: None,
             sections: Some((after.bad, after.sections)),
             reference: best.reference.filter(|_| synced),
             speed: best.speed.filter(|_| synced),
             audio_delay: self.media.delay,
+            length: self.cues.iter().map(Cue::end_secs).fold(0.0, f64::max),
             moves: if synced { moves(self.cues, &best.cues) } else { Vec::new() },
             tried: summary,
             cues: synced.then_some(best.cues),

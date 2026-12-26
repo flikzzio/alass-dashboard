@@ -156,8 +156,8 @@ fn sync_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
         Status::StillOff => "still_off",
     };
     let message = match report.status {
-        Status::Synced => format!("Synced, now {:.2} s from the speech", report.error),
-        Status::InSync => format!("Already in sync, {:.2} s from the speech", report.error),
+        Status::Synced => format!("Synced, now {}", report.distance()),
+        Status::InSync => format!("Already in sync, {}", report.distance()),
         Status::StillOff => format!("Still off by {:.2} s and nothing better was found, left as it is", report.error),
     };
     let mut entry = Entry { status, message: &message, ..Default::default() };
@@ -171,7 +171,8 @@ fn sync_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
         stamp = files::stamp(&path)?;
     }
     entry.method = report.method;
-    entry.error = Some(report.error);
+    // only a distance from the speech can be compared between subtitles
+    entry.error = report.reference_error.is_none().then_some(report.error);
     entry.was = Some(report.was);
     entry.report = Some(serde_json::to_string(&report)?);
     save(app, task, Some(stamp), &entry)?;

@@ -1,6 +1,6 @@
 //! Reads the log of the old post-processing script, so that its history isn't lost.
 
-use crate::{app::App, catalog, library::Library};
+use crate::{app::App, catalog, engine::sync::distance, library::Library};
 use anyhow::Result;
 use regex::Regex;
 use rusqlite::params;
@@ -64,10 +64,17 @@ fn read_line(line: &str) -> Option<Old> {
         (_, Some(s)) => s.split_whitespace().filter_map(clock).map(|by| json!([null, by])).collect(),
         _ => Vec::new(),
     };
+    // ref=embedded(0.16s): aligned with a subtitle that is itself that far from the speech. Only the transcript method
+    // measures the error against that subtitle.
+    let (reference, reference_error) = match field("ref").and_then(|r| r.split_once('(')) {
+        Some((kind, e)) => (Some(kind), number(e).filter(|_| method == Some("transcript"))),
+        None => (field("ref"), None),
+    };
+    let from = |e: f64| distance(e, reference_error);
     let message = match (status, error) {
-        ("synced", Some(e)) => format!("Synced, {e:.2} s from the speech"),
+        ("synced", Some(e)) => format!("Synced, {}", from(e)),
         ("synced", None) => "Synced".into(),
-        ("in_sync", Some(e)) => format!("Already in sync, {e:.2} s from the speech"),
+        ("in_sync", Some(e)) => format!("Already in sync, {}", from(e)),
         ("in_sync", None) => "Already in sync".into(),
         ("still_off", _) if rest.starts_with("big shift") => {
             "A block would have moved by a minute or more, left as it was".into()
@@ -84,7 +91,7 @@ fn read_line(line: &str) -> Option<Old> {
         message,
         report: json!({
             "status": status, "method": method, "error": error, "was": was, "matched": field("matched").and_then(pair),
-            "sections": field("bad").and_then(pair), "reference": field("ref"),
+            "sections": field("bad").and_then(pair), "reference": reference, "reference_error": reference_error,
             "speed": field("fps").filter(|f| *f != "1"), "moves": moves,
         }),
     })
@@ -144,7 +151,14 @@ pub fn import(app: &App, l: &Library, log: &str, offset: i64) -> Result<(usize, 
         if new > 0 {
             tx.execute(
                 "UPDATE subtitles SET status = ?2, method = ?3, error = ?4, was = ?5, synced = ?6 WHERE id = ?1 AND coalesce(synced, 0) < ?6",
-                params![id, old.status, old.report["method"].as_str(), old.report["error"].as_f64(), old.report["was"].as_f64(), at],
+                params![
+                    id,
+                    old.status,
+                    old.report["method"].as_str(),
+                    old.report["error"].as_f64().filter(|_| old.report["reference_error"].is_null()),
+                    old.report["was"].as_f64(),
+                    at
+                ],
             )?;
         }
     }
@@ -180,6 +194,17 @@ mod tests {
         assert_eq!(o.report["matched"], json!([310, 402]));
         assert_eq!(o.report["moves"], json!([[12.0, -3.85], [640.0, 1.2]]));
         assert_eq!((&o.report["was"], &o.report["speed"]), (&json!(3.7), &json!("25/23.976")));
+    }
+
+    #[test]
+    fn tells_a_reference_from_the_speech() {
+        let o = read_line(
+            "2026-11-03 04:05:06 OK 30s kept=asr err=0.02s (was 1.00s) matched=90/100 ref=embedded(0.16s) fps=1 \
+             segments=[1:+1.00] /movies/Film/Film.de.srt",
+        )
+        .unwrap();
+        assert_eq!(o.message, "Synced, 0.02 s from a subtitle that is 0.16 s from the speech");
+        assert_eq!(o.report["reference"], json!("embedded"));
     }
 
     #[test]
