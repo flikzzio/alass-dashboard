@@ -1,60 +1,121 @@
 # alass-dashboard
 
-Re-times the subtitles Bazarr downloads so they match the speech in the video, and shows the results in a
-Sonarr-style web dashboard.
+Re-times the subtitles [Bazarr](https://www.bazarr.media) downloads so they match the speech in the video, and shows
+what it did in a web dashboard. Everything runs in one small container.
 
-| Folder | What it is |
-|---|---|
-| `hook/` | `alass-pp.sh`, a Bazarr post-processing script. It uses a speech transcript when it can, and otherwise [alass](https://github.com/kaegi/alass) and [ffsubsync](https://github.com/smacke/ffsubsync). The original subtitle is backed up before it is replaced. |
-| `asr/` | A small [faster-whisper](https://github.com/SYSTRAN/faster-whisper) service that returns word timings for a video. |
-| `dashboard/` | Web UI: sync status per show, episode and movie, with re-sync and re-download buttons. |
+- **New downloads are synced by themselves.** Bazarr calls the dashboard after each download.
+- **It listens to the film.** Lines are matched to a transcript of the speech. Where that isn't possible, they are
+  aligned with a subtitle that fits, or with speech activity.
+- **It leaves good subtitles alone**, and doesn't touch a subtitle when no correction is good enough.
+- **Every change can be undone.** The earlier version is kept for 60 days.
+- **It does next to nothing when idle.** Decoding and transcribing run in separate processes that end with the job.
 
-## Layout it expects
+## Install
 
-The dashboard has three libraries, each backed by its own Bazarr instance:
+```yaml
+services:
+  alass-dashboard:
+    build: https://github.com/flikzzio/alass-dashboard.git
+    environment:
+      PUID: 1000
+      PGID: 1000
+    volumes:
+      - ./config:/config
+      - /path/to/media:/media
+    ports:
+      - 8899:8899
+    restart: unless-stopped
+```
 
-| Library | Bazarr folder | TV | Movies |
-|---|---|---|---|
-| 1080p | `bazarr` | `Media/TV-Shows/1080p` | `Media/Movies/1080p` |
-| 4K | `bazarr-4k` | `Media/TV-Shows/4K` | `Media/Movies/4K` |
-| Anime | `bazarr-anime` | `Media/Anime` | `Media/Movies/Anime` |
+`PUID` and `PGID` are the user and group that own your media. The first build takes a few minutes, as it compiles
+ffmpeg, alass and whisper.cpp for your machine's architecture (amd64 or arm64).
 
-Inside Bazarr, TV is mounted at `/tv` and movies at `/movies` (`/anime` for anime movies). To change any of this,
-edit `INSTANCES` at the top of `dashboard/server.py` and the volumes in `docker-compose.yml`.
-
-## Setup
-
-1. For each Bazarr instance, create a `tools` folder in its appdata folder. With `<appdata>/bazarr` mounted at
-   `/config`, that is `<appdata>/bazarr/tools`, seen by Bazarr as `/config/tools`.
-2. Copy `hook/alass-pp.sh` and `hook/asrfix.py` into it, add the Linux `alass` binary from the
-   [alass releases](https://github.com/kaegi/alass/releases) as `alass`, and make both `alass` and the script
-   executable.
-3. Copy `hook/asr.conf.example` there as `asr.conf` and set the address and media paths for that library.
-4. In Bazarr, turn on custom post-processing with this command, and turn off Bazarr's own subtitle sync:
+1. Start it with `docker compose up -d` and open `http://YOUR-SERVER:8899`.
+2. Enter Bazarr's address and API key. The dashboard suggests which folder in `/media` belongs to which folder in
+   Bazarr; correct it if needed. Run more than one Bazarr? Add a library for each in **Settings**.
+3. Copy the command from **Settings, Sync new downloads** into Bazarr under **Settings, Subtitles, Custom
+   Post-Processing**, and turn off Bazarr's own subtitle synchronization. The command looks like this:
 
    ```
-   /config/tools/alass-pp.sh {{episode}} {{subtitles}}
+   curl -sS -m 10 -H "X-Api-Key: KEY" http://YOUR-SERVER:8899/api/hooks/bazarr/home --data-raw {{episode}} --data-raw {{subtitles}}
    ```
 
-5. Start the services:
+If a call doesn't get through, for example during an update, the dashboard finds the download in Bazarr's history a
+few minutes later.
 
-   ```sh
-   SERVER_IP=192.0.2.10 MEDIA=/path/to/Media APPDATA=/path/to/appdata docker compose up -d --build
-   ```
+## Settings
 
-6. Open `http://SERVER_IP:8899`.
+| Variable | Default | |
+| --- | --- | --- |
+| `PUID`, `PGID` | `1000` | User and group for all files |
+| `UMASK` | | For example `002` |
+| `AUTH_PASSWORD` | | Turns on the login |
+| `AUTH_USERNAME` | `admin` | |
+| `ALLOWED_HOSTS` | | Names under which the dashboard may be opened, see [Security](#security) |
+| `SPEECH_MODEL` | `base` | `tiny`, `base`, `small`, `medium`, `large-v3-turbo`, or `off` to only use speech activity |
+| `SPEECH_THREADS` | up to 3 | Processor cores for transcribing |
+| `SPEECH_BEAM` | `5` | `1` is faster and needs less memory, but is a little less exact |
+| `SYNC_WORKERS` | `1` | Subtitles synced at the same time |
+| `CATCH_UP_MINUTES` | `15` | How often to look for missed downloads, `0` turns it off |
+| `BACKUP_DAYS` | `60` | How long earlier versions are kept |
+| `PORT` | `8899` | |
 
-The dashboard reads the Sonarr and Radarr addresses and API keys from each Bazarr `config.yaml`, along with its
-path mappings. The keys stay on the server.
+`/config` holds the database, the backups, the transcripts and the speech model, which is downloaded when it is first
+needed (82 MB for `base`).
 
-`hook/prune-cache.sh` is optional: run it daily to delete cached data for videos that no longer exist. Set `APP`
-and `MEDIA` to your folders, and try `--dry-run` first.
+## How a subtitle is synced
+
+1. The audio track in the original language is transcribed once per video, with the time of every word.
+2. A subtitle in the spoken language is matched line by line with these words. This corrects a wrong start, cuts, and
+   another frame rate.
+3. A subtitle in another language is aligned with one in the spoken language, either next to the video or inside it,
+   after that one has been matched to the speech.
+4. If too few lines match, the subtitle is compared with speech activity in sections of eight minutes. It is only
+   changed when a correction fits clearly better.
+
+Forced subtitles skip steps 2 and 3. Pictures (PGS, VobSub) can't be synced.
 
 ## Security
 
-Neither the dashboard nor the speech service has a login. Anyone who can reach the dashboard can start jobs that
-change subtitle files. Keep both on your local network.
+Changing anything takes a session and a matching CSRF token, and the webhook takes its own key, which you can renew in
+Settings. API keys never leave the server.
+
+Without `AUTH_PASSWORD`, anyone in your network can use the dashboard. It then only answers to IP addresses and local
+names, so that a website can't reach it through a DNS trick. Set `ALLOWED_HOSTS=subs.example.com` when you open it
+under a public name, and set a password if it can be reached from outside.
+
+## Moving from the old scripts
+
+1. Set up the container as above, with one library for each of your Bazarr instances.
+2. Replace `/config/tools/alass-pp.sh …` in every Bazarr with the new command.
+3. To keep your history, import each `alass-pp.log` under **Settings, History from the old version**.
+4. To save transcribing everything again, copy the `*.words` files from the old cache folders into `config/cache`.
+5. Remove the old containers and the `tools` folders.
+
+| Before | Now |
+| --- | --- |
+| `BAZARR_1080P`, `BAZARR_4K`, `BAZARR_ANIME` | Libraries in Settings |
+| `ASR_MODEL` | `SPEECH_MODEL` |
+| `ASR_THREADS` | `SPEECH_THREADS` |
+
+## Development
+
+| Folder | |
+| --- | --- |
+| `server/` | The server and the sync engine, in Rust |
+| `web/` | The interface, in React |
+| `transcriber/` | A small program around whisper.cpp that prints words and their times |
+| `e2e/` | Tests that run against the finished container |
+
+```sh
+cd server && cargo test
+cd web && npm install && npm run dev     # expects a server on port 8899
+docker build -t alass-dashboard:test .
+```
+
+[`build.yml`](.github/workflows/build.yml) shows how the end-to-end tests are started.
 
 ## License
 
-MIT. alass, ffsubsync and faster-whisper have their own licenses.
+MIT. The image also contains alass (GPL-3.0), FFmpeg (LGPL-2.1) and whisper.cpp (MIT), see
+[THIRD-PARTY.md](THIRD-PARTY.md).
