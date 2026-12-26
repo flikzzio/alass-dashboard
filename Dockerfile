@@ -1,0 +1,93 @@
+# syntax=docker/dockerfile:1
+
+ARG ALPINE=3.25
+ARG RUST=1.100
+
+# ---- the web interface, a static bundle ----
+FROM --platform=$BUILDPLATFORM node:26-alpine${ALPINE} AS web
+WORKDIR /src
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build && mkdir -p /out/licenses && mv dist/licenses.md /out/licenses/web.md \
+ && cp node_modules/@fontsource-variable/onest/LICENSE /out/licenses/onest.txt \
+ && find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' \) -exec gzip -9 -k {} +
+
+# ---- ffmpeg and ffprobe with nothing but audio decoding and text subtitles ----
+FROM alpine:${ALPINE} AS ffmpeg
+ARG FFMPEG=9.0.3
+RUN apk add --no-cache build-base nasm zlib-dev zlib-static
+ADD --checksum=sha256:ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da \
+    https://ffmpeg.org/releases/ffmpeg-${FFMPEG}.tar.xz /src/ffmpeg.tar.xz
+WORKDIR /src
+RUN tar -xJf ffmpeg.tar.xz --strip-components=1 \
+ && ./configure --prefix=/out --extra-ldflags=-static --enable-zlib \
+      --disable-everything --disable-autodetect --disable-doc --disable-debug --disable-network --disable-ffplay \
+      --disable-avdevice --disable-swscale \
+      --enable-protocol=file,pipe \
+      --enable-demuxer=aac,ac3,asf,avi,dts,eac3,flac,flv,matroska,mov,mp3,mpegps,mpegts,ogg,truehd,wav,ass,srt,webvtt \
+      --enable-parser=aac,aac_latm,ac3,av1,dca,flac,h264,hevc,mlp,mpeg4video,mpegaudio,mpegvideo,opus,vc1,vorbis,vp8,vp9 \
+      --enable-decoder=aac,aac_latm,ac3,alac,dca,eac3,flac,mlp,mp1,mp2,mp3,opus,truehd,vorbis,wmalossless,wmapro,wmav1,wmav2,pcm_alaw,pcm_bluray,pcm_dvd,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_s16be,pcm_s16le,pcm_s24be,pcm_s24le,pcm_s32le,pcm_u8,adpcm_ima_wav,adpcm_ms,ass,ssa,srt,subrip,text,movtext,webvtt \
+      --enable-encoder=pcm_s16le,srt,subrip \
+      --enable-muxer=pcm_s16le,srt \
+      --enable-filter=aresample \
+ && make -j"$(nproc)" && make install \
+ && mkdir /out/licenses && cp COPYING.LGPLv2.1 /out/licenses/ffmpeg.txt
+
+# ---- alass ----
+FROM rust:${RUST}-alpine${ALPINE} AS alass
+RUN apk add --no-cache musl-dev
+RUN cargo install alass-cli --version 2.0.0 --locked --root /out --config profile.release.strip=true
+ADD --checksum=sha256:8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903 \
+    https://raw.githubusercontent.com/kaegi/alass/c438ff6344b24319e6804ed42cceb606d63961ea/LICENSE /out/licenses/alass.txt
+
+# ---- the transcriber: whisper.cpp, with code paths for every kind of processor picked at run time ----
+FROM alpine:${ALPINE} AS transcriber
+RUN apk add --no-cache build-base cmake git linux-headers samurai
+RUN git init -q /whisper && cd /whisper \
+ && git fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp 96ec4d9823e9d0211944172da35f9f29134af990 \
+ && git checkout -q FETCH_HEAD
+COPY transcriber/ /src/
+RUN cmake -S /src -B /build -G Ninja -DWHISPER_SOURCE=/whisper -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/build/bin -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=/build/bin \
+      -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+ && cmake --build /build \
+ && mkdir -p /out/bin /out/licenses \
+ && cp -P /build/bin/transcriber /build/bin/*.so* /out/bin/ && strip /out/bin/transcriber /out/bin/*.so* \
+ && cp /whisper/LICENSE /out/licenses/whisper.cpp.txt
+ADD --checksum=sha256:2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987 \
+    https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin \
+    /out/models/silero-vad.bin
+
+# ---- the server ----
+FROM rust:${RUST}-alpine${ALPINE} AS server
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY server/Cargo.toml server/Cargo.lock ./
+# the dependencies alone first, so that they stay cached until the lock file changes
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs && cargo build --release --locked
+COPY server/src/ src/
+RUN touch src/main.rs src/lib.rs && cargo build --release --locked
+
+# ---- everything together ----
+FROM alpine:${ALPINE}
+RUN apk add --no-cache libstdc++
+COPY LICENSE THIRD-PARTY.md /usr/share/licenses/alass-dashboard/
+COPY --from=web /out/licenses/ /usr/share/licenses/alass-dashboard/
+COPY --from=ffmpeg /out/licenses/ /usr/share/licenses/alass-dashboard/
+COPY --from=alass /out/licenses/ /usr/share/licenses/alass-dashboard/
+COPY --from=transcriber /out/licenses/ /usr/share/licenses/alass-dashboard/
+COPY --from=ffmpeg /out/bin/ffmpeg /out/bin/ffprobe /usr/local/bin/
+COPY --from=alass /out/bin/alass-cli /usr/local/bin/alass
+COPY --from=transcriber --chmod=644 /out/models/ /app/models/
+COPY --from=transcriber /out/bin/ /app/transcriber/
+COPY --from=web /src/dist/ /app/web/
+COPY --from=server /src/target/release/alass-dashboard /usr/local/bin/
+
+ENV TRANSCRIBER=/app/transcriber/transcriber
+VOLUME /config
+EXPOSE 8899
+HEALTHCHECK --interval=1m --timeout=5s --start-period=30s --start-interval=2s CMD ["alass-dashboard", "health"]
+# starts as root to hand /config over to PUID:PGID, then runs as that user
+CMD ["alass-dashboard"]

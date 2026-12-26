@@ -1,0 +1,10 @@
+*
+!LICENSE
+!THIRD-PARTY.md
+!server/Cargo.toml
+!server/Cargo.lock
+!server/src
+!transcriber
+!web
+web/node_modules
+web/dist
