@@ -1,10 +1,6 @@
 //! File writes that can't leave a half-written subtitle behind.
 
-use std::{
-    fs, io,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{fs, io, io::Write, path::Path};
 
 /// Replaces a file in one step: the data goes to a temporary file in the same folder, which is then renamed over the
 /// original. Owner and permissions are kept, and a symlink stays a symlink.
@@ -82,12 +78,6 @@ pub fn back_up(path: &Path, folder: &Path) -> io::Result<String> {
     let stored = format!("{id:016x}.{}", &name[name.len() - keep..]);
     replace(&folder.join(&stored), &data)?;
     Ok(stored)
-}
-
-pub fn with_extension(path: &Path, ext: &str) -> PathBuf {
-    let mut p = path.to_owned();
-    p.set_extension(ext);
-    p
 }
 
 #[cfg(test)]
