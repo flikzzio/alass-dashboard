@@ -1,0 +1,112 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    # a pull request from a branch of this repository has been built by its push already
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            server/target
+          key: server-${{ hashFiles('server/Cargo.lock') }}
+      - run: rustup toolchain install 1.100 --profile minimal -c rustfmt,clippy && rustup default 1.100
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  web:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  image:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      IMAGE: alass-dashboard:test
+      CONTAINER: alass-dashboard
+      MEDIA: ${{ github.workspace }}/media
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Start the container
+        run: |
+          mkdir -p "$MEDIA"
+          docker run -d --name "$CONTAINER" -p 8899:8899 --add-host host.docker.internal:host-gateway \
+            -e PUID="$(id -u)" -e PGID="$(id -g)" -e SPEECH_THREADS=4 \
+            -v config:/config -v "$MEDIA:/media" "$IMAGE"
+          timeout 60 sh -c 'until [ "$(docker inspect -f {{.State.Health.Status}} "$CONTAINER")" = healthy ]; do sleep 1; done'
+          sleep 5
+          {
+            echo "| ${{ matrix.arch }} | |"
+            echo "| --- | --- |"
+            echo "| Image | $(docker image inspect -f '{{.Size}}' "$IMAGE" | awk '{ printf "%.1f MB", $1 / 1e6 }') |"
+            echo "| Compressed | $(docker save "$IMAGE" | gzip -6 | wc -c | awk '{ printf "%.1f MB", $1 / 1e6 }') |"
+            echo "| Memory when idle | $(docker exec "$CONTAINER" awk '/VmRSS/ { printf "%.1f MB", $2 / 1024 }' /proc/1/status) |"
+            echo "| Processor time after start | $(docker exec "$CONTAINER" awk '{ printf "%.2f s", ($14 + $15) / 100 }' /proc/1/stat) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install a complete ffmpeg to compare with
+        run: sudo apt-get update -qq && sudo apt-get install -qq --no-install-recommends ffmpeg > /dev/null
+
+      - name: Test the container
+        env:
+          BAZARR: http://host.docker.internal:6767
+        run: node --test --test-reporter=spec e2e/
+
+      - name: Show the container's log
+        if: always()
+        run: docker logs "$CONTAINER"
