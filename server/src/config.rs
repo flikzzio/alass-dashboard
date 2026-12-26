@@ -51,6 +51,19 @@ fn path(name: &str, default: &str) -> PathBuf {
 }
 
 impl Config {
+    /// Fails when a part of the installation can't be read. Syncing would go on without a transcriber, only worse.
+    pub fn check(&self) -> Result<()> {
+        let mut parts = vec![self.web_dir.join("index.html")];
+        if self.speech.is_some() {
+            parts.extend([self.tools.transcriber.clone(), self.tools.vad_model.clone()]);
+        }
+        // a bare name is looked up in PATH
+        for part in parts.iter().filter(|p| p.is_absolute()) {
+            std::fs::File::open(part).with_context(|| format!("can't read {}", part.display()))?;
+        }
+        Ok(())
+    }
+
     pub fn from_env() -> Result<Self> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let model = var("SPEECH_MODEL").unwrap_or_else(|| "base".into()).to_lowercase();

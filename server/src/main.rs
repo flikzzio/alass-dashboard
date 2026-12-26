@@ -18,6 +18,7 @@ fn serve() -> Result<()> {
     let config = Config::from_env()?;
     #[cfg(unix)]
     alass_dashboard::user::drop_root(&config.config_dir)?;
+    config.check()?;
     let address = SocketAddr::from(([0, 0, 0, 0], config.port));
     let app = App::new(config)?;
     queue::recover(&app)?;
