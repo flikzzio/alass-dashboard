@@ -14,6 +14,8 @@ RUN npm run build && mkdir -p /out/licenses && mv dist/licenses.md /out/licenses
  && find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' \) -exec gzip -9 -k {} +
 
 # ---- ffmpeg and ffprobe with nothing but audio decoding and text subtitles ----
+# H.264 is the exception: without its decoder ffprobe gets the start times of such files wrong. The raw video formats
+# are there to recognize the streams in MPEG files.
 FROM alpine:${ALPINE} AS ffmpeg
 ARG FFMPEG=9.0.3
 RUN apk add --no-cache build-base nasm zlib-dev zlib-static
@@ -25,9 +27,9 @@ RUN tar -xJf ffmpeg.tar.xz --strip-components=1 \
       --disable-everything --disable-autodetect --disable-doc --disable-debug --disable-network --disable-ffplay \
       --disable-avdevice --disable-swscale \
       --enable-protocol=file,pipe \
-      --enable-demuxer=aac,ac3,asf,avi,dts,eac3,flac,flv,matroska,mov,mp3,mpegps,mpegts,ogg,truehd,wav,ass,srt,webvtt \
+      --enable-demuxer=aac,ac3,asf,avi,dts,eac3,flac,flv,h264,hevc,loas,m4v,matroska,mov,mp3,mpegps,mpegts,mpegvideo,ogg,truehd,wav,ass,srt,webvtt \
       --enable-parser=aac,aac_latm,ac3,av1,dca,flac,h264,hevc,mlp,mpeg4video,mpegaudio,mpegvideo,opus,vc1,vorbis,vp8,vp9 \
-      --enable-decoder=aac,aac_latm,ac3,alac,dca,eac3,flac,mlp,mp1,mp2,mp3,opus,truehd,vorbis,wmalossless,wmapro,wmav1,wmav2,pcm_alaw,pcm_bluray,pcm_dvd,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_s16be,pcm_s16le,pcm_s24be,pcm_s24le,pcm_s32le,pcm_u8,adpcm_ima_wav,adpcm_ms,ass,ssa,srt,subrip,text,movtext,webvtt \
+      --enable-decoder=aac,aac_latm,ac3,alac,dca,eac3,flac,h264,mlp,mp1,mp2,mp3,opus,truehd,vorbis,wmalossless,wmapro,wmav1,wmav2,pcm_alaw,pcm_bluray,pcm_dvd,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_s16be,pcm_s16le,pcm_s24be,pcm_s24le,pcm_s32le,pcm_u8,adpcm_ima_wav,adpcm_ms,ass,ssa,srt,subrip,text,movtext,webvtt \
       --enable-encoder=pcm_s16le,srt,subrip \
       --enable-muxer=pcm_s16le,srt \
       --enable-filter=aresample \
@@ -37,8 +39,9 @@ RUN tar -xJf ffmpeg.tar.xz --strip-components=1 \
 # ---- alass ----
 FROM rust:${RUST}-alpine${ALPINE} AS alass
 RUN apk add --no-cache musl-dev
-RUN cargo install alass-cli --version 2.0.0 --locked --root /out --config profile.release.strip=true
-ADD --checksum=sha256:8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903 \
+RUN cargo install alass-cli --version 2.0.0 --locked --root /out --config profile.release.strip=true \
+ && mkdir /out/licenses
+ADD --chmod=644 --checksum=sha256:8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903 \
     https://raw.githubusercontent.com/kaegi/alass/c438ff6344b24319e6804ed42cceb606d63961ea/LICENSE /out/licenses/alass.txt
 
 # ---- the transcriber: whisper.cpp, with code paths for every kind of processor picked at run time ----
@@ -53,10 +56,10 @@ RUN cmake -S /src -B /build -G Ninja -DWHISPER_SOURCE=/whisper -DCMAKE_BUILD_TYP
       -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/build/bin -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=/build/bin \
       -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
  && cmake --build /build \
- && mkdir -p /out/bin /out/licenses \
+ && mkdir -p /out/bin /out/licenses /out/models \
  && cp -P /build/bin/transcriber /build/bin/*.so* /out/bin/ && strip /out/bin/transcriber /out/bin/*.so* \
  && cp /whisper/LICENSE /out/licenses/whisper.cpp.txt
-ADD --checksum=sha256:2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987 \
+ADD --chmod=644 --checksum=sha256:2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987 \
     https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin \
     /out/models/silero-vad.bin
 
@@ -80,7 +83,7 @@ COPY --from=alass /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=transcriber /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=ffmpeg /out/bin/ffmpeg /out/bin/ffprobe /usr/local/bin/
 COPY --from=alass /out/bin/alass-cli /usr/local/bin/alass
-COPY --from=transcriber --chmod=644 /out/models/ /app/models/
+COPY --from=transcriber /out/models/ /app/models/
 COPY --from=transcriber /out/bin/ /app/transcriber/
 COPY --from=web /src/dist/ /app/web/
 COPY --from=server /src/target/release/alass-dashboard /usr/local/bin/
