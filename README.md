@@ -27,7 +27,7 @@ services:
     restart: unless-stopped
 ```
 
-`PUID` and `PGID` are the user and group that own your media. The first build takes a few minutes, as it compiles
+`PUID` and `PGID` are the user and group that own your media (99 and 100 on Unraid). The first build takes a few minutes, as it compiles
 ffmpeg, alass and whisper.cpp for your machine's architecture (amd64 or arm64).
 
 1. Start it with `docker compose up -d` and open `http://YOUR-SERVER:8899`.
