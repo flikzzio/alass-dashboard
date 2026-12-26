@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.20)
+project(transcriber CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(WHISPER_SOURCE "" CACHE PATH "whisper.cpp source tree")
+set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+add_subdirectory(${WHISPER_SOURCE} whisper EXCLUDE_FROM_ALL)
+
+add_executable(transcriber main.cpp)
+target_link_libraries(transcriber PRIVATE whisper ggml)
+if(MSVC)
+  target_compile_options(transcriber PRIVATE /utf-8)
+endif()
+install(TARGETS transcriber RUNTIME)

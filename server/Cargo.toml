@@ -1,0 +1,40 @@
+[package]
+name = "alass-dashboard"
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+description = "Re-times subtitles to the speech in the video, with a web dashboard"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+chardetng = "0.1"
+encoding_rs = "0.8"
+getrandom = "0.3"
+hmac = "0.12"
+md-5 = "0.10"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "fs", "set-header"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+webrtc-vad = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.dev]
+opt-level = 1

@@ -1,4 +1,0 @@
-ASR_URL=http://SERVER_IP:8900
-# where the hook's /tv and /movies are inside the asr container
-ASR_TV=/media/TV-Shows/1080p
-ASR_MOVIES=/media/Movies/1080p

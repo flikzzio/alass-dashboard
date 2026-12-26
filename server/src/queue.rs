@@ -1,0 +1,476 @@
+//! Jobs and their tasks. They live in the database, so a restart loses nothing; workers sleep until there is
+//! something to do.
+
+use crate::{app::App, db::now};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+/// A task that was interrupted this often is probably what brings the service down.
+const MAX_TRIES: i64 = 3;
+
+pub struct Queue {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+struct State {
+    paused: bool,
+    stopping: bool,
+    running: HashMap<i64, Arc<Live>>,
+}
+
+/// A task while it runs.
+pub struct Live {
+    pub cancel: Arc<AtomicBool>,
+    log: Mutex<Vec<String>>,
+    progress: Mutex<(f64, Option<Instant>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Task {
+    pub id: i64,
+    pub job: i64,
+    pub library: i64,
+    pub subtitle: Option<i64>,
+    pub action: String,
+    pub video: String,
+    pub label: String,
+    pub language: String,
+    pub data: Value,
+    pub created: i64,
+    pub started: i64,
+}
+
+pub struct NewTask {
+    pub subtitle: Option<i64>,
+    pub action: &'static str,
+    pub video: String,
+    pub label: String,
+    pub language: String,
+    pub data: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum End {
+    Done,
+    Failed,
+    /// Nothing was changed, on purpose.
+    Skipped,
+    Cancelled,
+}
+
+impl End {
+    fn name(self) -> &'static str {
+        match self {
+            End::Done => "done",
+            End::Failed => "failed",
+            End::Skipped => "skipped",
+            End::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl Queue {
+    pub fn new(paused: bool) -> Self {
+        Queue { state: Mutex::new(State { paused, stopping: false, running: HashMap::new() }), wake: Condvar::new() }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.state.lock().unwrap().paused
+    }
+
+    pub fn wake(&self) {
+        // taking the lock makes sure that a worker about to sleep doesn't miss this
+        drop(self.state.lock().unwrap());
+        self.wake.notify_all();
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.state.lock().unwrap().stopping
+    }
+
+    pub fn live(&self, task: i64) -> Option<Arc<Live>> {
+        self.state.lock().unwrap().running.get(&task).cloned()
+    }
+
+    /// Stops all work for a shutdown and waits for it. The tasks go back into the queue.
+    pub fn stop(&self, limit: Duration) {
+        let mut s = self.state.lock().unwrap();
+        s.stopping = true;
+        s.running.values().for_each(|l| l.cancel.store(true, Relaxed));
+        self.wake.notify_all();
+        let _ = self.wake.wait_timeout_while(s, limit, |s| !s.running.is_empty());
+    }
+}
+
+impl Live {
+    pub fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    pub fn progress(&self) -> f64 {
+        self.progress.lock().unwrap().0
+    }
+}
+
+pub fn set_paused(app: &App, paused: bool) -> Result<()> {
+    app.db.set("paused", if paused { "1" } else { "0" })?;
+    app.queue.state.lock().unwrap().paused = paused;
+    app.queue.wake.notify_all();
+    app.emit("queue", json!({}));
+    Ok(())
+}
+
+/// Puts tasks that were cut off by a crash or restart back into the queue.
+pub fn recover(app: &App) -> Result<()> {
+    let c = app.db.get();
+    c.execute(
+        "UPDATE tasks SET state = 'failed', finished = ?, message = 'Stopped after the service went down several times while working on it'
+         WHERE state = 'running' AND tries >= ?",
+        [now(), MAX_TRIES],
+    )?;
+    let n = c.execute("UPDATE tasks SET state = 'queued', started = NULL WHERE state = 'running'", [])?;
+    if n > 0 {
+        println!("continuing {n} interrupted task(s)");
+    }
+    c.execute(
+        "UPDATE jobs SET finished = ? WHERE finished IS NULL
+             AND NOT EXISTS (SELECT 1 FROM tasks WHERE job_id = jobs.id AND state IN ('queued', 'running'))",
+        [now()],
+    )?;
+    Ok(())
+}
+
+pub struct NewJob<'a> {
+    pub library: i64,
+    pub action: &'a str,
+    pub source: &'a str,
+    pub label: &'a str,
+    pub detail: &'a str,
+}
+
+/// Adds a job. A subtitle that already waits for the same thing isn't added twice; None if that leaves nothing.
+pub fn add_job(app: &App, job: NewJob, tasks: Vec<NewTask>) -> Result<Option<i64>> {
+    let id = {
+        let mut c = app.db.get();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO jobs (library_id, action, source, label, detail, created) VALUES (?, ?, ?, ?, ?, ?)",
+            params![job.library, job.action, job.source, job.label, job.detail, now()],
+        )?;
+        let id = tx.last_insert_rowid();
+        // a fresh download shouldn't wait behind a whole library
+        let priority = (tasks.len() <= 5) as i64;
+        let mut added = 0;
+        for t in tasks {
+            added += add_task(&tx, id, priority, t)? as usize;
+        }
+        if added == 0 {
+            return Ok(None);
+        }
+        tx.commit()?;
+        id
+    };
+    app.queue.wake();
+    app.emit("job", json!({ "id": id }));
+    Ok(Some(id))
+}
+
+/// Returns false when the same is already waiting.
+pub fn add_task(c: &Connection, job: i64, priority: i64, t: NewTask) -> Result<bool> {
+    if let Some(s) = t.subtitle {
+        let waiting: Option<i64> = c
+            .prepare_cached("SELECT id FROM tasks WHERE state = 'queued' AND subtitle_id = ? AND action = ? LIMIT 1")?
+            .query_row(params![s, t.action], |r| r.get(0))
+            .optional()?;
+        if let Some(waiting) = waiting {
+            c.execute("UPDATE tasks SET priority = max(priority, ?) WHERE id = ?", [priority, waiting])?;
+            return Ok(false);
+        }
+    }
+    let lane = if t.action == "sync" { "sync" } else { "download" };
+    c.prepare_cached(
+        "INSERT INTO tasks (job_id, subtitle_id, action, lane, video, label, language, data, priority, created)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )?
+    .execute(params![
+        job,
+        t.subtitle,
+        t.action,
+        lane,
+        t.video,
+        t.label,
+        t.language,
+        t.data.to_string(),
+        priority,
+        now()
+    ])?;
+    Ok(true)
+}
+
+/// Waits for the next task of a lane. None when the service is stopping.
+pub fn next(app: &App, lane: &str) -> Option<(Task, Arc<Live>)> {
+    let mut s = app.queue.state.lock().unwrap();
+    loop {
+        if s.stopping {
+            return None;
+        }
+        let mut sleep = None;
+        if !s.paused {
+            match claim(app, lane) {
+                Ok(Some(task)) => {
+                    let live = Arc::new(Live {
+                        cancel: Default::default(),
+                        log: Default::default(),
+                        progress: Default::default(),
+                    });
+                    s.running.insert(task.id, live.clone());
+                    drop(s);
+                    app.emit("task", json!({ "id": task.id, "job": task.job, "state": "running" }));
+                    return Some((task, live));
+                }
+                Ok(None) => sleep = next_ready(app, lane).unwrap_or(Some(60)),
+                Err(e) => {
+                    eprintln!("could not read the queue: {e:#}");
+                    sleep = Some(60);
+                }
+            }
+        }
+        s = match sleep {
+            Some(seconds) => app.queue.wake.wait_timeout(s, Duration::from_secs(seconds.max(1) as u64)).unwrap().0,
+            None => app.queue.wake.wait(s).unwrap(),
+        };
+    }
+}
+
+fn claim(app: &App, lane: &str) -> Result<Option<Task>> {
+    let c = app.db.get();
+    let now = now();
+    // two subtitles of one video share its transcript, so the second waits for the first
+    let task = c
+        .prepare_cached(
+            "SELECT t.id, t.job_id, j.library_id, t.subtitle_id, t.action, t.video, t.label, t.language, t.data, t.created
+             FROM tasks t JOIN jobs j ON j.id = t.job_id
+             WHERE t.state = 'queued' AND t.lane = ?1 AND t.ready <= ?2
+                 AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.state = 'running' AND r.lane = ?1 AND r.video = t.video)
+             ORDER BY t.priority DESC, t.id LIMIT 1",
+        )?
+        .query_row(params![lane, now], |r| {
+            Ok(Task {
+                id: r.get(0)?,
+                job: r.get(1)?,
+                library: r.get(2)?,
+                subtitle: r.get(3)?,
+                action: r.get(4)?,
+                video: r.get(5)?,
+                label: r.get(6)?,
+                language: r.get(7)?,
+                data: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+                created: r.get(9)?,
+                started: now,
+            })
+        })
+        .optional()?;
+    if let Some(t) = &task {
+        c.execute(
+            "UPDATE tasks SET state = 'running', started = ?, tries = tries + 1, message = '' WHERE id = ?",
+            [now, t.id],
+        )?;
+    }
+    Ok(task)
+}
+
+/// Seconds until a task that was put off may start.
+fn next_ready(app: &App, lane: &str) -> Result<Option<i64>> {
+    let c = app.db.get();
+    let ready: Option<i64> = c.query_row(
+        "SELECT min(ready) FROM tasks WHERE state = 'queued' AND lane = ?1 AND ready > ?2",
+        params![lane, now()],
+        |r| r.get(0),
+    )?;
+    Ok(ready.map(|r| r - now()))
+}
+
+/// Adds a line to a running task's log.
+pub fn note(app: &App, task: &Task, live: &Live, line: String) {
+    app.emit("log", json!({ "task": task.id, "line": line }));
+    live.log.lock().unwrap().push(line);
+}
+
+pub fn progress(app: &App, task: &Task, live: &Live, share: f64) {
+    let mut p = live.progress.lock().unwrap();
+    p.0 = share;
+    if p.1.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+        p.1 = Some(Instant::now());
+        app.emit("progress", json!({ "task": task.id, "progress": share }));
+    }
+}
+
+pub fn finish(app: &App, task: &Task, live: &Live, end: End, message: &str) -> Result<()> {
+    let log = live.log().join("\n");
+    app.db.get().execute(
+        "UPDATE tasks SET state = ?, finished = ?, message = ?, log = ? WHERE id = ?",
+        params![end.name(), now(), message, log, task.id],
+    )?;
+    release(app, task);
+    close_job(app, task.job)?;
+    app.emit("task", json!({ "id": task.id, "job": task.job, "state": end, "subtitle": task.subtitle }));
+    Ok(())
+}
+
+/// Puts a task back to be started later, or right after a restart. It doesn't count as a try.
+pub fn put_off(app: &App, task: &Task, until: i64, why: &str) -> Result<()> {
+    app.db.get().execute(
+        "UPDATE tasks SET state = 'queued', started = NULL, ready = ?, message = ?, tries = tries - 1 WHERE id = ?",
+        params![until, why, task.id],
+    )?;
+    release(app, task);
+    app.emit("task", json!({ "id": task.id, "job": task.job, "state": "queued" }));
+    Ok(())
+}
+
+fn release(app: &App, task: &Task) {
+    app.queue.state.lock().unwrap().running.remove(&task.id);
+    app.queue.wake.notify_all();
+}
+
+fn close_job(app: &App, job: i64) -> Result<()> {
+    let done = app.db.get().execute(
+        "UPDATE jobs SET finished = ?1 WHERE id = ?2 AND finished IS NULL
+             AND NOT EXISTS (SELECT 1 FROM tasks WHERE job_id = ?2 AND state IN ('queued', 'running'))",
+        [now(), job],
+    )?;
+    if done > 0 {
+        app.emit("job", json!({ "id": job }));
+    }
+    Ok(())
+}
+
+/// Cancels a job, or one task of it.
+pub fn cancel(app: &App, job: i64, task: Option<i64>) -> Result<()> {
+    let running: Vec<i64> = {
+        let c = app.db.get();
+        c.execute(
+            "UPDATE tasks SET state = 'cancelled', finished = ?1, message = 'Cancelled' WHERE job_id = ?2 AND state = 'queued'
+                 AND (?3 IS NULL OR id = ?3)",
+            params![now(), job, task],
+        )?;
+        let mut q =
+            c.prepare("SELECT id FROM tasks WHERE job_id = ?1 AND state = 'running' AND (?2 IS NULL OR id = ?2)")?;
+        q.query_map(params![job, task], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    for id in running {
+        if let Some(live) = app.queue.live(id) {
+            live.cancel.store(true, Relaxed);
+        }
+    }
+    close_job(app, job)?;
+    app.emit("job", json!({ "id": job }));
+    Ok(())
+}
+
+/// Starts the failed and cancelled tasks of a job again.
+pub fn retry(app: &App, job: i64) -> Result<usize> {
+    let n = {
+        let c = app.db.get();
+        let n = c.execute(
+            "UPDATE tasks SET state = 'queued', tries = 0, ready = 0, started = NULL, finished = NULL, message = '', log = ''
+             WHERE job_id = ? AND state IN ('failed', 'cancelled')",
+            [job],
+        )?;
+        if n > 0 {
+            c.execute("UPDATE jobs SET finished = NULL WHERE id = ?", [job])?;
+        }
+        n
+    };
+    app.queue.wake();
+    app.emit("job", json!({ "id": job }));
+    Ok(n)
+}
+
+// ---- what the pages show ----
+
+const JOB: &str = "SELECT j.*, l.name AS library, count(*) AS total,
+        sum(t.state = 'queued') AS queued, sum(t.state = 'running') AS running, sum(t.state = 'done') AS done,
+        sum(t.state = 'failed') AS failed, sum(t.state = 'skipped') AS skipped, sum(t.state = 'cancelled') AS cancelled
+    FROM jobs j JOIN libraries l ON l.id = j.library_id JOIN tasks t ON t.job_id = j.id";
+
+fn job_row(r: &Row) -> rusqlite::Result<Value> {
+    let n = |k: &str| r.get::<_, i64>(k);
+    Ok(json!({
+        "id": n("id")?, "library": r.get::<_, String>("library")?, "action": r.get::<_, String>("action")?,
+        "source": r.get::<_, String>("source")?, "label": r.get::<_, String>("label")?,
+        "detail": r.get::<_, String>("detail")?, "created": n("created")?,
+        "finished": r.get::<_, Option<i64>>("finished")?, "total": n("total")?, "queued": n("queued")?,
+        "running": n("running")?, "done": n("done")?, "failed": n("failed")?, "skipped": n("skipped")?,
+        "cancelled": n("cancelled")?,
+    }))
+}
+
+/// Unfinished jobs first, then the latest finished ones.
+pub fn jobs(app: &App, limit: i64) -> Result<Value> {
+    let (jobs, running) = {
+        let c = app.db.get();
+        let mut q = c.prepare_cached(&format!(
+            "{JOB} GROUP BY j.id ORDER BY j.finished IS NOT NULL, j.finished DESC, j.id LIMIT ?"
+        ))?;
+        let jobs: Vec<Value> = q.query_map([limit], job_row)?.collect::<Result<_, _>>()?;
+        let mut q = c.prepare_cached(&format!("{TASK} WHERE t.state = 'running' ORDER BY t.started"))?;
+        (jobs, q.query_map([], task_row)?.collect::<Result<Vec<_>, _>>()?)
+    };
+    let running: Vec<Value> = running.into_iter().map(|t| with_live(app, t)).collect();
+    Ok(json!({ "jobs": jobs, "running": running, "paused": app.queue.paused() }))
+}
+
+pub fn job(app: &App, id: i64) -> Result<Option<Value>> {
+    let (job, tasks) = {
+        let c = app.db.get();
+        let job = c.query_row(&format!("{JOB} WHERE j.id = ? GROUP BY j.id"), [id], job_row).optional()?;
+        let mut q = c.prepare_cached(&format!("{TASK} WHERE t.job_id = ? ORDER BY t.id"))?;
+        (job, q.query_map([id], task_row)?.collect::<Result<Vec<_>, _>>()?)
+    };
+    Ok(job.map(|j| json!({ "job": j, "tasks": tasks.into_iter().map(|t| with_live(app, t)).collect::<Vec<_>>() })))
+}
+
+const TASK: &str =
+    "SELECT t.*, s.library_id, s.kind, s.title_id FROM tasks t LEFT JOIN subtitles s ON s.id = t.subtitle_id";
+
+fn task_row(r: &Row) -> rusqlite::Result<Value> {
+    let state: String = r.get("state")?;
+    let ready: i64 = r.get("ready")?;
+    Ok(json!({
+        "id": r.get::<_, i64>("id")?, "job": r.get::<_, i64>("job_id")?, "subtitle": r.get::<_, Option<i64>>("subtitle_id")?,
+        "action": r.get::<_, String>("action")?, "label": r.get::<_, String>("label")?,
+        "language": r.get::<_, String>("language")?, "ready": (state == "queued" && ready > now()).then_some(ready),
+        "state": state, "started": r.get::<_, Option<i64>>("started")?, "finished": r.get::<_, Option<i64>>("finished")?,
+        "message": r.get::<_, String>("message")?,
+    }))
+}
+
+fn with_live(app: &App, mut task: Value) -> Value {
+    if let Some(live) = task["id"].as_i64().and_then(|id| app.queue.live(id)) {
+        task["progress"] = live.progress().into();
+        task["step"] = live.log.lock().unwrap().last().cloned().into();
+    }
+    task
+}
+
+pub fn log(app: &App, task: i64) -> Result<Vec<String>> {
+    if let Some(live) = app.queue.live(task) {
+        return Ok(live.log());
+    }
+    let log: Option<String> =
+        app.db.get().query_row("SELECT log FROM tasks WHERE id = ?", [task], |r| r.get(0)).optional()?;
+    Ok(log.unwrap_or_default().lines().map(str::to_owned).collect())
+}
