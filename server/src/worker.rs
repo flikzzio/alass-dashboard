@@ -14,7 +14,7 @@ use crate::{
     srt,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     cell::OnceCell,
@@ -181,23 +181,26 @@ fn sync_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
         Status::InSync => format!("Already in sync, {}", report.distance()),
         Status::StillOff => format!("Still off by {:.2} s and nothing better was found, left as it is", report.error),
     };
-    let mut entry = Entry { status, message: &message, ..Default::default() };
-    let mut stamp = stamp;
+    let mut entry = Entry {
+        status,
+        message: &message,
+        method: report.method,
+        // only a distance from the speech can be compared between subtitles
+        error: report.reference_error.is_none().then_some(report.error),
+        was: Some(report.was),
+        report: Some(serde_json::to_string(&report)?),
+        backup: None,
+    };
     if let Some(new) = &report.cues {
         if files::stamp(&path)? != stamp {
             return Ok(Outcome::Later(db::now() + 5, "The subtitle changed during the sync, starting again".into()));
         }
         let new = srt::retime(&bytes, new).context("the new times don't fit the file")?;
         entry.backup = Some(files::back_up(&path, &app.folder("backups")).context("could not back up the subtitle")?);
-        files::replace(&path, &new).context("could not write the subtitle")?;
-        stamp = files::stamp(&path)?;
+        overwrite(app, task, &path, &new, &entry)?;
+    } else {
+        save(app, task, Some(stamp), &entry)?;
     }
-    entry.method = report.method;
-    // only a distance from the speech can be compared between subtitles
-    entry.error = report.reference_error.is_none().then_some(report.error);
-    entry.was = Some(report.was);
-    entry.report = Some(serde_json::to_string(&report)?);
-    save(app, task, Some(stamp), &entry)?;
     Ok(Outcome::End(End::Done, message))
 }
 
@@ -252,20 +255,40 @@ struct Entry<'a> {
 
 /// Adds a result to a subtitle's history and makes it the current one.
 fn save(app: &App, task: &Task, stamp: Option<Stamp>, e: &Entry) -> Result<()> {
-    let Some(id) = task.subtitle else { return Ok(()) };
-    let now = db::now();
     let mut c = app.db.get();
     let tx = c.transaction()?;
-    tx.execute(
-        "INSERT INTO results (subtitle_id, at, status, seconds, message, report, backup) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![id, now, e.status, now - task.started, e.message, e.report, e.backup],
-    )?;
-    tx.execute(
-        "UPDATE subtitles SET status = ?, method = ?, error = ?, was = ?, synced = ?, size = ?, modified = ? WHERE id = ?",
-        params![e.status, e.method, e.error, e.was, now, stamp.map(|s| s.size as i64), stamp.map(|s| s.modified), id],
-    )?;
+    add_result(&tx, task, e)?;
+    make_current(&tx, task, stamp, e)?;
     tx.commit()?;
     Ok(())
+}
+
+fn add_result(c: &Connection, task: &Task, e: &Entry) -> Result<i64> {
+    let now = db::now();
+    c.execute(
+        "INSERT INTO results (subtitle_id, at, status, seconds, message, report, backup) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![task.subtitle, now, e.status, now - task.started, e.message, e.report, e.backup],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+fn make_current(c: &Connection, task: &Task, stamp: Option<Stamp>, e: &Entry) -> Result<()> {
+    let (size, modified) = (stamp.map(|s| s.size as i64), stamp.map(|s| s.modified));
+    c.execute(
+        "UPDATE subtitles SET status = ?, method = ?, error = ?, was = ?, synced = ?, size = ?, modified = ? WHERE id = ?",
+        params![e.status, e.method, e.error, e.was, db::now(), size, modified, task.subtitle],
+    )?;
+    Ok(())
+}
+
+/// Writes a synced subtitle. The result comes first, as it knows the backup: whatever happens then, there is a way back.
+fn overwrite(app: &App, task: &Task, path: &Path, new: &[u8], e: &Entry) -> Result<()> {
+    let result = app.db.durably(|c| add_result(c, task, e))?;
+    if let Err(e) = files::replace(path, new) {
+        app.db.get().execute("DELETE FROM results WHERE id = ?", [result])?;
+        return Err(anyhow::Error::from(e).context("could not write the subtitle"));
+    }
+    make_current(&app.db.get(), task, Some(files::stamp(path)?), e)
 }
 
 /// Puts back the subtitle that a sync or a new download replaced.
@@ -334,10 +357,10 @@ impl Old {
             return Ok(Old { path, kept: None, resumed: false, around });
         }
         let kept = Kept::of(&path, &folder).context("could not back up the subtitle")?;
-        app.db.get().execute(
-            "UPDATE tasks SET data = json_patch(data, ?) WHERE id = ?",
-            params![serde_json::to_string(&kept)?, task.id],
-        )?;
+        let data = serde_json::to_string(&kept)?;
+        app.db.durably(|c| {
+            Ok(c.execute("UPDATE tasks SET data = json_patch(data, ?) WHERE id = ?", params![data, task.id])?)
+        })?;
         Ok(Old { path, kept: Some(kept), resumed: false, around })
     }
 
@@ -702,7 +725,7 @@ fn fetch_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
     Ok(Outcome::End(End::Done, "Bazarr downloaded a new subtitle".into()))
 }
 
-fn row_video(c: &rusqlite::Connection, task: &Task) -> Result<String> {
+fn row_video(c: &Connection, task: &Task) -> Result<String> {
     Ok(c.query_row("SELECT video FROM subtitles WHERE id = ?", [task.subtitle], |r| r.get(0))?)
 }
 

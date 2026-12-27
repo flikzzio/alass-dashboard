@@ -145,6 +145,20 @@ impl Db {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Makes a change that even a power cut can't undo. After one, the last moments of all others may be missing.
+    pub fn durably<T>(&self, change: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut c = self.get();
+        c.pragma_update(None, "synchronous", "FULL")?;
+        let saved = (|| {
+            let tx = c.transaction()?;
+            let done = change(&tx)?;
+            tx.commit()?;
+            Ok(done)
+        })();
+        c.pragma_update(None, "synchronous", "NORMAL")?;
+        saved
+    }
+
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
         Ok(self.get().query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional()?)
