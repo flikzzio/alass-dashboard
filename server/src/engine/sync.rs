@@ -128,6 +128,13 @@ impl std::error::Error for Skip {}
 
 const MIN_LINES: usize = 20;
 
+/// The cache file of the English subtitle track.
+const TRACK: &str = "track.srt";
+
+/// Cache files that could not be made, with the time and the reason. Not kept for longer than the program runs, as the
+/// next try may work.
+static FAILED: Mutex<BTreeMap<PathBuf, (i64, String)>> = Mutex::new(BTreeMap::new());
+
 /// Works out the best times for a subtitle. Writes only to the cache and the temporary folder.
 pub fn sync(ctx: &Ctx, video: &Path, subtitle: &Path, cues: &[Cue]) -> Result<Report> {
     let name = Name::of(subtitle, video);
@@ -279,21 +286,26 @@ impl Job<'_> {
         Ok(transcribe::read(&text).map(|(head, words)| (head.language, words)))
     }
 
-    /// Makes the transcript, unless that has failed for another subtitle since this one was asked for: a try takes minutes.
+    /// Why a cache file could not be made, if that was tried since this sync was asked for: a try takes minutes.
+    fn failed(&self, file: &str) -> Option<String> {
+        let failed = FAILED.lock().unwrap().get(&self.cache.path(file)).cloned();
+        failed.filter(|(at, _)| *at >= self.ctx.asked.max(self.cache.video_changed / 1000)).map(|(_, why)| why)
+    }
+
+    fn remember_failure(&self, file: &str, why: &anyhow::Error) {
+        FAILED.lock().unwrap().insert(self.cache.path(file), (now(), format!("{why:#}")));
+    }
+
+    /// Makes the transcript, unless that has just failed for another subtitle.
     fn transcribe(&self, file: &str, model: &SpeechModel) -> Result<String> {
-        static FAILED: Mutex<BTreeMap<PathBuf, (i64, String)>> = Mutex::new(BTreeMap::new());
-        let path = self.cache.path(file);
-        let failed = FAILED.lock().unwrap().get(&path).cloned();
-        if let Some((at, why)) = failed
-            && at >= self.ctx.asked.max(self.cache.video_changed / 1000)
-        {
+        if let Some(why) = self.failed(file) {
             bail!("it has just failed for another subtitle ({why})");
         }
         let text = self.read_audio(|track| transcribe::transcribe(self.ctx, self.video, &self.media, model, track));
         match &text {
             Ok(text) => self.cache.write(file, text.as_bytes()),
             Err(e) if e.is::<Cancelled>() || e.is::<NoModel>() => {}
-            Err(e) => drop(FAILED.lock().unwrap().insert(path, (now(), format!("{e:#}")))),
+            Err(e) => self.remember_failure(file, e),
         }
         text
     }
@@ -301,19 +313,19 @@ impl Job<'_> {
     /// Reads the audio, and saves the English track on the way if that hasn't been done yet, as going through a large
     /// video twice takes minutes. `read` gets the file for the track.
     fn read_audio<T>(&self, read: impl Fn(Option<&Path>) -> Result<T>) -> Result<T> {
-        if self.media.english_track.is_none() || self.cache.read("track.srt").is_some() {
+        if self.media.english_track.is_none() || self.saved_track().is_some() || self.failed(TRACK).is_some() {
             return read(None);
         }
-        let track = self.ctx.tmp.join("track.srt");
+        let track = self.ctx.tmp.join(TRACK);
         match read(Some(&track)) {
             Ok(done) => {
-                self.cache.write("track.srt", &fs::read(&track)?);
+                self.save_track(&fs::read(&track)?);
                 Ok(done)
             }
             Err(e) if e.is::<media::Unreadable>() && !e.is::<Cancelled>() => {
                 let done = read(None)?;
                 // so it was the track that ffmpeg could not read
-                self.cache.write("track.srt", b"");
+                self.remember_failure(TRACK, &e);
                 Ok(done)
             }
             Err(e) => Err(e),
@@ -616,25 +628,41 @@ impl Job<'_> {
             .collect()
     }
 
-    /// The English text track inside the video, extracted once. An empty cache file means there is none.
+    /// The English text track inside the video, extracted once.
     fn english_track(&self) -> Result<Option<Vec<Cue>>> {
         let Some(track) = self.media.english_track else { return Ok(None) };
-        let data = match self.cache.read("track.srt") {
+        let data = match self.saved_track() {
             Some(data) => data,
+            None if self.failed(TRACK).is_some() => return Ok(None),
             None => {
                 self.ctx.note("Reading the English track in the video");
-                let out = self.ctx.tmp.join("track.srt");
-                let data = match media::extract_track(self.ctx, self.video, track, &out) {
-                    Ok(()) => fs::read(&out).unwrap_or_default(),
+                let out = self.ctx.tmp.join(TRACK);
+                let read = media::extract_track(self.ctx, self.video, track, &out).and_then(|_| Ok(fs::read(&out)?));
+                match read {
+                    Ok(data) => {
+                        self.save_track(&data);
+                        data
+                    }
                     Err(e) if e.is::<Cancelled>() => return Err(e),
-                    Err(_) => Vec::new(),
-                };
-                self.cache.write("track.srt", &data);
-                data
+                    Err(e) => {
+                        self.ctx.note(format!("No English track: {e:#}"));
+                        self.remember_failure(TRACK, &e);
+                        return Ok(None);
+                    }
+                }
             }
         };
         let cues = srt::parse(&srt::decode(&data));
         Ok((cues.len() > 20).then_some(cues))
+    }
+
+    /// The track as it was extracted before. Version 2.0 left an empty file after an error, so that is no answer.
+    fn saved_track(&self) -> Option<Vec<u8>> {
+        self.cache.read(TRACK).filter(|data| !data.is_empty())
+    }
+
+    fn save_track(&self, data: &[u8]) {
+        self.cache.write(TRACK, if data.is_empty() { b"\n" } else { data });
     }
 }
 

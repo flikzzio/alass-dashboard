@@ -4,7 +4,7 @@
 use alass_dashboard::{
     app::App,
     config::{Config, SpeechModel, Tools},
-    engine::models,
+    engine::{models, sync},
     queue::{self, NewJob},
     srt, worker,
 };
@@ -26,12 +26,14 @@ fn main() {
     if ["ffprobe", "ffmpeg", "transcriber", "alass"].contains(&&*name) {
         return stand_in(&name, program.parent().unwrap(), &args[1..]);
     }
-    let tests: [(&str, fn()); 5] = [
+    let tests: [(&str, fn()); 7] = [
         ("a_crash_after_writing_keeps_the_way_back", a_crash_after_writing_keeps_the_way_back),
         ("a_sync_waits_for_its_speech_model", a_sync_waits_for_its_speech_model),
         ("a_failed_transcription_is_not_repeated", a_failed_transcription_is_not_repeated),
         ("audio_and_english_track_are_read_together", audio_and_english_track_are_read_together),
         ("an_unreadable_track_costs_no_transcript", an_unreadable_track_costs_no_transcript),
+        ("an_unreadable_track_is_tried_again_later", an_unreadable_track_is_tried_again_later),
+        ("an_empty_track_from_before_is_no_answer", an_empty_track_from_before_is_no_answer),
     ];
     let wanted: Vec<&String> = args[1..].iter().filter(|a| !a.starts_with('-')).collect();
     for (name, test) in tests {
@@ -305,5 +307,39 @@ fn an_unreadable_track_costs_no_transcript() {
     worker::start(&film.app);
     let (state, message, log) = film.wait(film.sync(&[1]), &["done", "failed", "skipped"]).remove(0);
     assert!(state == "done" && log.contains("Transcript: "), "{state}: {message}\n{log}");
-    assert_eq!((film.started("ffmpeg"), film.cached("track.srt")), (2, Some(String::new())), "{log}");
+    assert_eq!((film.started("ffmpeg"), film.cached("track.srt")), (2, None), "{log}");
+}
+
+/// An error, as when a share is gone for a moment, doesn't mean that the video has no English track.
+fn an_unreadable_track_is_tried_again_later() {
+    let film = Film::new(&["de"]);
+    let broken = film.dir.path().join("broken track");
+    fs::write(&broken, "").unwrap();
+    worker::start(&film.app);
+    let sync = || {
+        fs::copy(golden("de.late.srt"), film.subtitle("de")).unwrap();
+        thread::sleep(Duration::from_millis(1100));
+        let (state, message, log) = film.wait(film.sync(&[1]), &["done", "failed", "skipped"]).remove(0);
+        assert_eq!(state, "done", "{message}\n{log}");
+        log
+    };
+    sync();
+    let log = sync();
+    assert!(log.contains("No English track: ffmpeg failed: the track is broken"), "{log}");
+    assert_eq!((film.started("ffmpeg"), film.cached("track.srt")), (3, None), "{log}");
+    fs::remove_file(broken).unwrap();
+    let log = sync();
+    assert!(log.contains("Reference: track in the video"), "{log}");
+    assert_eq!(film.cached("track.srt"), fs::read_to_string(golden("en.plain.srt")).ok());
+}
+
+/// Version 2.0 saved an empty track after an error.
+fn an_empty_track_from_before_is_no_answer() {
+    let film = Film::new(&["de"]);
+    let key = sync::video_key(&film.video(), fs::metadata(film.video()).unwrap().len());
+    let cache = film.app.folder("cache");
+    fs::create_dir_all(&cache).and_then(|_| fs::write(cache.join(format!("{key}.track.srt")), "")).unwrap();
+    worker::start(&film.app);
+    let (state, message, log) = film.wait(film.sync(&[1]), &["done", "failed", "skipped"]).remove(0);
+    assert!(state == "done" && log.contains("Reference: track in the video"), "{state}: {message}\n{log}");
 }
