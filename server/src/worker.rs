@@ -2,7 +2,7 @@
 
 use crate::{
     app::App,
-    bazarr::{Bazarr, Item},
+    bazarr::{Bazarr, Item, Language},
     catalog, db,
     engine::{
         run::{Cancelled, Ctx},
@@ -17,6 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
+    cell::OnceCell,
     collections::HashSet,
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -354,7 +355,7 @@ fn kept_in(data: &Value) -> Option<Kept> {
 /// Once a replacement has ended with a file in place, its old file must not come back by itself any more.
 fn forget_kept(app: &App, task: i64) -> Result<()> {
     app.db.get().execute(
-        "UPDATE tasks SET data = json_remove(data, '$.backup', '$.size', '$.modified', '$.mode') WHERE id = ?",
+        "UPDATE tasks SET data = json_remove(data, '$.backup', '$.size', '$.modified', '$.mode', '$.apart') WHERE id = ?",
         [task],
     )?;
     Ok(())
@@ -425,6 +426,7 @@ struct Search<'a> {
     library: &'a Library,
     item: Item,
     old: Option<&'a Old>,
+    apart: OnceCell<bool>,
 }
 
 impl Search<'_> {
@@ -474,14 +476,39 @@ impl Search<'_> {
         ask(self.live, move || Bazarr::of(&l).search(item, &language, hi, forced), || true)
     }
 
+    /// Whether Bazarr wants this language both ways, with and without the extras for the hearing impaired, and the other
+    /// one is missing. A file of that kind is then no answer to this search. Has to be known before the ban, and is kept
+    /// for a restart.
+    fn apart(&self) -> Result<bool> {
+        if self.old.is_none() {
+            return Ok(false);
+        }
+        if let Some(known) = self.apart.get().copied().or_else(|| self.task.data["apart"].as_bool()) {
+            return Ok(known);
+        }
+        let b = Bazarr::of(self.library);
+        let missing: Vec<Language> = match self.item {
+            Item::Series { episode, .. } => b.episode(episode)?.into_iter().flat_map(|e| e.missing).collect(),
+            Item::Movies { movie } => b.movies(Some(movie))?.into_iter().flat_map(|m| m.missing).collect(),
+        };
+        let (hi, forced) = (self.task.data["hi"] == true, self.task.data["forced"] == true);
+        let apart = missing.iter().any(|m| m.code2 == self.task.language && m.forced == forced && m.hi != hi);
+        self.app.db.get().execute(
+            "UPDATE tasks SET data = json_set(data, '$.apart', json(?)) WHERE id = ?",
+            params![apart.to_string(), self.task.id],
+        )?;
+        Ok(*self.apart.get_or_init(|| apart))
+    }
+
     /// The file of a subtitle that has arrived since the task began.
     fn arrived(&self) -> Result<Option<PathBuf>> {
         let since = self.task.started * 1000 - 2000;
-        let forced = self.task.data["forced"] == true;
+        let (hi, forced, apart) = (self.task.data["hi"] == true, self.task.data["forced"] == true, self.apart()?);
         let folder = self.app.folder("backups");
         let mut new: Vec<(i64, PathBuf)> = catalog::reload(self.app, self.library, self.item)?
             .into_iter()
             .filter(|(language, flag, _)| *language == self.task.language && (*flag == "forced") == forced)
+            .filter(|(_, flag, _)| !apart || (*flag == "hi") == hi)
             .map(|(.., path)| PathBuf::from(path))
             .filter(|path| self.old.is_none_or(|old| old.path != *path && !old.around.contains(path)))
             .filter_map(|p| Some((files::stamp(&p).ok()?.modified, p)))
@@ -538,6 +565,7 @@ impl Search<'_> {
     }
 
     fn run(&self) -> Result<Option<PathBuf>> {
+        self.apart()?;
         if self.old.is_some_and(|old| old.resumed)
             && let Some(path) = self.arrived()?
         {
@@ -592,7 +620,7 @@ fn fetch_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
     let l = library::get(&app.db, task.library)?.context("the library is gone")?;
     let item: Item = serde_json::from_value(task.data["item"].clone()).context("the task is incomplete")?;
     let old = if task.action == "replace" { Some(Old::of(app, task)?) } else { None };
-    let search = Search { app, task, live, library: &l, item, old: old.as_ref() };
+    let search = Search { app, task, live, library: &l, item, old: old.as_ref(), apart: OnceCell::new() };
 
     let mut found = search.run();
     let stopping = app.queue.stopping();

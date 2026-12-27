@@ -491,3 +491,34 @@ fn a_replacement_survives_failed_answers() {
     assert_eq!(state, "done", "{message}");
     assert_eq!(fs::read_to_string(p.file(1)).unwrap(), "new");
 }
+
+/// When Bazarr wants English both with and without the extras for the hearing impaired, one doesn't replace the other.
+#[test]
+fn an_unrelated_subtitle_is_no_replacement() {
+    let wanted = json!([{ "code2": "en", "hi": true, "forced": false }]);
+    let (p, state, message) = replace(wanted, |dir, n| {
+        match n {
+            1 => fs::write(dir.join("1.en.hi.srt"), "unrelated").unwrap(),
+            3 => fs::write(dir.join("1.en.srt"), "new").unwrap(),
+            _ => {}
+        }
+        200
+    });
+    assert_eq!(state, "done", "{message}");
+    assert_eq!(fs::read_to_string(p.file(1)).unwrap(), "new");
+    assert_eq!(fs::read_to_string(p.dir.path().join("1.en.hi.srt")).unwrap(), "unrelated");
+}
+
+/// When it only wants English, either kind will do.
+#[test]
+fn a_replacement_may_be_of_the_other_kind() {
+    let (p, state, message) = replace(json!([]), |dir, n| {
+        if n == 1 {
+            fs::write(dir.join("1.en.hi.srt"), "new").unwrap();
+        }
+        200
+    });
+    assert_eq!(state, "done", "{message}");
+    assert!(!p.file(1).exists(), "the old one goes");
+    assert_eq!(fs::read_to_string(p.dir.path().join("1.en.hi.srt")).unwrap(), "new");
+}
