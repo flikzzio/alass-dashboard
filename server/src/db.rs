@@ -115,6 +115,13 @@ CREATE INDEX cached_videos_by_path ON cached_videos (path);
 ",
 ];
 
+/// They change no data, so the version stays and an older release can still open the database.
+const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS tasks_waiting ON tasks (lane, priority DESC, id) WHERE state = 'queued';
+CREATE INDEX IF NOT EXISTS tasks_running ON tasks (lane, video) WHERE state = 'running';
+CREATE INDEX IF NOT EXISTS tasks_by_subtitle ON tasks (subtitle_id, state);
+";
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let c = Connection::open(path).with_context(|| format!("could not open {}", path.display()))?;
@@ -129,6 +136,7 @@ impl Db {
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             c.execute_batch(&format!("BEGIN; {sql}; PRAGMA user_version = {}; COMMIT;", i + 1))?;
         }
+        c.execute_batch(INDEXES)?;
         Ok(Db(Mutex::new(c)))
     }
 
