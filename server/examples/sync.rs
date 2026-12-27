@@ -12,6 +12,7 @@ use std::{fs, path::Path};
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [video, subtitle, output @ ..] = args.as_slice() else { anyhow::bail!("usage: sync VIDEO SUBTITLE [OUTPUT]") };
+    alass_dashboard::use_ring();
     let config = Config::from_env()?;
     let tmp = tempfile::tempdir()?;
     let ctx = Ctx {

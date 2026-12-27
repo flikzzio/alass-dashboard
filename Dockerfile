@@ -74,6 +74,7 @@ FROM rust:${RUST}-alpine${ALPINE} AS server
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./
+COPY server/.cargo/ .cargo/
 # the dependencies alone first, so that they stay cached until the lock file changes
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs && cargo build --release --locked
 COPY licenses.sh /

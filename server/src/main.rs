@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use std::{net::SocketAddr, thread, time::Duration};
 
 fn main() {
+    alass_dashboard::use_ring();
     let result = match std::env::args().nth(1).as_deref() {
         None => serve(),
         Some("health") => health(),

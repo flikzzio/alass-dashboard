@@ -15,3 +15,9 @@ pub mod srt;
 #[cfg(unix)]
 pub mod user;
 pub mod worker;
+
+/// Encrypts connections with ring. Has to be called once, before the first of them.
+#[allow(deprecated)] // for its lack of post-quantum algorithms, which nothing here needs
+pub fn use_ring() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
