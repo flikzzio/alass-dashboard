@@ -20,6 +20,19 @@ fn serve() -> Result<()> {
     alass_dashboard::user::drop_root(&config.config_dir)?;
     config.check()?;
     let address = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(5))
+        .enable_all()
+        .build()?;
+    // before any work starts, so that a stop is never missed and a port in use costs no task a try
+    let (stop, listener) = runtime.block_on(async {
+        let stop = stop_signal()?;
+        let listener = tokio::net::TcpListener::bind(address).await;
+        anyhow::Ok((stop, listener.with_context(|| format!("could not listen on {address}"))?))
+    })?;
+
     let app = App::new(config)?;
     queue::recover(&app)?;
     worker::put_back_missing(&app)?;
@@ -28,20 +41,11 @@ fn serve() -> Result<()> {
         let app = app.clone();
         thread::spawn(move || housekeeping(&app));
     }
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(16)
-        .thread_keep_alive(Duration::from_secs(5))
-        .enable_all()
-        .build()?;
+    println!("alass-dashboard {} is listening on port {}", env!("CARGO_PKG_VERSION"), address.port());
     runtime.block_on(async {
-        let listener =
-            tokio::net::TcpListener::bind(address).await.with_context(|| format!("could not listen on {address}"))?;
-        println!("alass-dashboard {} is listening on port {}", env!("CARGO_PKG_VERSION"), address.port());
         tokio::select! {
             r = axum::serve(listener, api::router(app.clone())) => r?,
-            _ = stop_signal() => println!("stopping"),
+            _ = stop => println!("stopping"),
         }
         anyhow::Ok(())
     })?;
@@ -51,19 +55,22 @@ fn serve() -> Result<()> {
     Ok(())
 }
 
-async fn stop_signal() {
+/// Listens for the signals to stop from now on, also while nobody waits for them. The first process of a container
+/// doesn't get any that it hasn't asked for.
+fn stop_signal() -> Result<impl Future<Output = ()>> {
     #[cfg(unix)]
-    {
+    let (mut a, mut b) = {
         use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut term) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            return;
+        (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?)
+    };
+    #[cfg(windows)]
+    let (mut a, mut b) = (tokio::signal::windows::ctrl_break()?, tokio::signal::windows::ctrl_c()?);
+    Ok(async move {
+        tokio::select! {
+            _ = a.recv() => {}
+            _ = b.recv() => {}
         }
-    }
-    let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 fn housekeeping(app: &App) {
