@@ -48,7 +48,8 @@ fn main() {
 
 fn stand_in(name: &str, dir: &Path, args: &[String]) {
     let mut started = fs::File::options().create(true).append(true).open(dir.join("started")).unwrap();
-    writeln!(started, "{name}").unwrap();
+    // in one piece, as others may start at the same moment
+    started.write_all(format!("{name}\n").as_bytes()).unwrap();
     let broken = |what: &str| {
         if dir.join(format!("broken {what}")).exists() {
             eprintln!("the {what} is broken");
