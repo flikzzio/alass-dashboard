@@ -80,9 +80,59 @@ pub fn back_up(path: &Path, folder: &Path) -> io::Result<String> {
     Ok(stored)
 }
 
+/// What a subtitle's name adds to the name of its video: "Film.en.hi.srt" is English for the hearing impaired.
+/// "Film.srt" and "Film.hi.srt" don't tell their language, that is how Bazarr names files when it leaves it out.
+pub fn language_of(subtitle: &str, video: &str) -> (Option<String>, &'static str) {
+    let file = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
+    let stem = |f: String| f.rsplit_once('.').map(|(s, _)| s.to_owned()).unwrap_or(f);
+    let (name, video) = (stem(file(subtitle)), stem(file(video)));
+    let added = match name.strip_prefix(&video) {
+        Some(rest) if rest.is_empty() || rest.starts_with('.') => rest,
+        _ => name.find('.').map_or("", |i| &name[i..]),
+    };
+    let mut parts: Vec<&str> = added.split('.').skip(1).collect();
+    let flag = match parts.last().map(|p| p.to_lowercase()).as_deref() {
+        Some("forced") => "forced",
+        Some("hi" | "sdh" | "cc") => "hi",
+        _ => "",
+    };
+    if !flag.is_empty() {
+        parts.pop();
+    }
+    let code = parts.last().filter(|c| {
+        (2..=3).contains(&c.split('-').next().unwrap_or_default().len())
+            && c.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+    });
+    (code.map(|c| c.to_string()), flag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn languages_in_file_names() {
+        let of = |s: &str, v: &str| {
+            let (language, flag) = language_of(s, v);
+            (language.unwrap_or_default(), flag)
+        };
+        let film = "/m/Film (2020).mkv";
+        assert_eq!(of("/m/Film (2020).en.srt", film), ("en".into(), ""));
+        assert_eq!(of("/m/Film (2020).pt-BR.hi.srt", film), ("pt-BR".into(), "hi"));
+        assert_eq!(of("/m/Film (2020).en.forced.srt", film), ("en".into(), "forced"));
+        assert_eq!(of("/m/Film (2020).srt", film), ("".into(), ""));
+        assert_eq!(of("/m/Film (2020).hi.srt", film), ("".into(), "hi"));
+        // nothing of the video's own name is a language
+        let show = "/m/Show.S01E01.WEB.mkv";
+        assert_eq!(of("/m/Show.S01E01.WEB.hi.srt", show), ("".into(), "hi"));
+        assert_eq!(of("/m/Show.S01E01.WEB.srt", show), ("".into(), ""));
+        assert_eq!(of("/m/Show.S01E01.WEB.uk.srt", show), ("uk".into(), ""));
+        assert_eq!(
+            of("/m/Show - S01E01 [EAC3 5.1][h264]-NTb.hi.srt", "/m/Show - S01E01 [EAC3 5.1][h264]-NTb.mkv").0,
+            ""
+        );
+        assert_eq!(of("/m/Other name.de.srt", film), ("de".into(), ""));
+    }
 
     #[test]
     fn replaces_in_one_step_and_leaves_nothing_behind() {

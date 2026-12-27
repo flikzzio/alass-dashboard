@@ -201,6 +201,17 @@ test("text in an old encoding survives", async () => {
   assert.equal(readFileSync(file, "utf8").split(line).length, text.split(line).length, "every line is complete and readable");
 });
 
+test("a name without a language is no obstacle", async () => {
+  const v = "/tv/Tears & Steel (2012)/Season 01/Tears & Steel - S01E02 - Part 2 [WEBDL-1080p]";
+  const file = join(season, "Tears & Steel - S01E02 - Part 2 [WEBDL-1080p].hi.srt");
+  writeFileSync(file, golden("en.late.srt"));
+  const got = await hook(`${v}.mkv`, `${v}.hi.srt`);
+  const { tasks } = await jobDone(+got.text.match(/job (\d+)/)[1]);
+  assert.match(tasks[0].message, /^Synced, now [\d.]+ s from the speech$/, "compared with the speech itself");
+  assert.ok(off(file).median < 0.35);
+  rmSync(file);
+});
+
 test("replacing a subtitle gets a new one and syncs it", async () => {
   found = golden("en.pal.srt");
   bazarr.download(new URLSearchParams({ seriesid: 1, episodeid: 1101, language: "en" }));

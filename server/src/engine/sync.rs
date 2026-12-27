@@ -125,7 +125,7 @@ const MIN_LINES: usize = 20;
 
 /// Works out the best times for a subtitle. Writes only to the cache and the temporary folder.
 pub fn sync(ctx: &Ctx, video: &Path, subtitle: &Path, cues: &[Cue]) -> Result<Report> {
-    let name = Name::of(subtitle);
+    let name = Name::of(subtitle, video);
     let media = media::probe(ctx, video).context("could not read the video")?;
     if media.audio.is_none() {
         return Err(Skip("the video has no audio").into());
@@ -142,20 +142,15 @@ pub fn sync(ctx: &Ctx, video: &Path, subtitle: &Path, cues: &[Cue]) -> Result<Re
 
 /// What a subtitle's file name says about it.
 struct Name {
+    /// Empty if the name doesn't tell.
     language: String,
     forced: bool,
 }
 
 impl Name {
-    fn of(path: &Path) -> Self {
-        let file = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-        let mut parts: Vec<&str> = file.split('.').collect();
-        parts.pop();
-        let forced = parts.contains(&"forced");
-        if matches!(parts.last(), Some(&("hi" | "forced" | "sdh" | "cc"))) {
-            parts.pop();
-        }
-        Name { language: parts.last().unwrap_or(&"").to_string(), forced }
+    fn of(subtitle: &Path, video: &Path) -> Self {
+        let (language, flag) = files::language_of(&subtitle.to_string_lossy(), &video.to_string_lossy());
+        Name { language: language.unwrap_or_default().to_lowercase(), forced: flag == "forced" }
     }
 }
 
@@ -237,7 +232,7 @@ impl Job<'_> {
         }
         self.ctx.note(format!("Transcript: {} words, spoken language {spoken}", transcript.len()));
 
-        if base_language(&self.name.language) == base_language(&spoken) {
+        if self.name.language.is_empty() || base_language(&self.name.language) == base_language(&spoken) {
             if let Some(m) = self.match_words(&transcript, &as_cues, self.cues)? {
                 return Ok(Some(self.transcript_report(m, "words".into(), None)));
             }
@@ -661,12 +656,13 @@ mod tests {
     #[test]
     fn reads_language_and_flags_from_the_name() {
         let n = |s: &str| {
-            let n = Name::of(Path::new(s));
+            let n = Name::of(Path::new(s), Path::new("/m/Film (2020).mkv"));
             (n.language, n.forced)
         };
         assert_eq!(n("/m/Film (2020).en.srt"), ("en".into(), false));
         assert_eq!(n("/m/Film (2020).pt-BR.hi.srt"), ("pt-br".into(), false));
-        assert_eq!(n("/m/Film.en.forced.srt"), ("en".into(), true));
+        assert_eq!(n("/m/Film (2020).en.forced.srt"), ("en".into(), true));
+        assert_eq!(n("/m/Film (2020).hi.srt"), ("".into(), false));
         assert_eq!((base_language("pt-br"), base_language("nb")), ("pt", "no"));
     }
 

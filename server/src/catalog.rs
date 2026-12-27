@@ -5,6 +5,7 @@ use crate::{
     app::App,
     bazarr::{self, Bazarr, Episode, Item, Language, Movie, Subtitle},
     db::now,
+    files,
     library::{self, Library},
 };
 use anyhow::{Context, Result, anyhow};
@@ -250,7 +251,8 @@ pub fn subtitle_id(c: &Connection, l: &Library, video: &str, path: &str) -> Resu
         return Ok(id);
     }
     let base = Path::new(video).file_stem().unwrap_or_default().to_string_lossy();
-    let (language, flag) = language_of(path);
+    let (language, flag) = files::language_of(path, video);
+    let language = language.unwrap_or_else(|| "?".into());
     let number = |i: usize| NUMBER.captures(&base).and_then(|c| c[i].parse::<i64>().ok());
     c.execute(
         "INSERT INTO subtitles (library_id, path, video, season, episode, name, language, flag, listed)
@@ -260,24 +262,6 @@ pub fn subtitle_id(c: &Connection, l: &Library, video: &str, path: &str) -> Resu
     let id = c.last_insert_rowid();
     adopt(c, l)?;
     Ok(id)
-}
-
-/// Language and flag from a name such as "Film.en.hi.srt".
-fn language_of(path: &str) -> (String, &'static str) {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let mut parts = name.rsplit('.').skip(1).peekable();
-    let flag = match parts.peek() {
-        Some(&"forced") => "forced",
-        Some(&("hi" | "sdh" | "cc")) => "hi",
-        _ => "",
-    };
-    if !flag.is_empty() {
-        parts.next();
-    }
-    let code = parts.next().unwrap_or("");
-    let is_code = (2..=3).contains(&code.split('-').next().unwrap_or("").len())
-        && code.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-');
-    (if is_code { code.to_owned() } else { "?".into() }, flag)
 }
 
 // ---- what the pages show ----
@@ -567,14 +551,6 @@ pub fn suggest_folders(paths: &[String], root: &Path) -> Vec<(String, Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn languages_in_file_names() {
-        assert_eq!(language_of("/a/Film (2020).en.srt"), ("en".into(), ""));
-        assert_eq!(language_of("/a/Film.pt-BR.hi.srt"), ("pt-BR".into(), "hi"));
-        assert_eq!(language_of("/a/Film.en.forced.srt"), ("en".into(), "forced"));
-        assert_eq!(language_of("/a/Show.S01E01.srt").0, "?");
-    }
 
     #[test]
     fn finds_folders_by_their_shows() {
