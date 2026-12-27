@@ -563,23 +563,31 @@ pub fn jobs(app: &App, limit: i64) -> Result<Value> {
     Ok(json!({ "jobs": jobs, "running": running, "paused": app.queue.paused() }))
 }
 
-pub fn job(app: &App, id: i64) -> Result<Option<Value>> {
+/// A job with its tasks, or only the first of them. While it isn't finished, what is going on comes first and then what
+/// went wrong.
+pub fn job(app: &App, id: i64, limit: Option<i64>) -> Result<Option<Value>> {
+    const RANK: &str = "CASE t.state WHEN 'running' THEN 0 WHEN 'failed' THEN 1 WHEN 'queued' THEN 2
+                            WHEN 'cancelled' THEN 4 ELSE 3 END, t.id";
     let eta = eta::of(app)?;
     let (job, tasks, together) = {
         let c = app.db.get();
         let job = c.query_row(&format!("{JOB} WHERE j.id = ? GROUP BY j.id"), [id], job_row).optional()?;
-        let mut q = c.prepare_cached(&format!("{TASK} WHERE t.job_id = ? ORDER BY t.id"))?;
+        let Some(job) = job else { return Ok(None) };
+        let order = if job["finished"].is_null() { RANK } else { "t.id" };
+        let mut q = c.prepare_cached(&format!("{TASK} WHERE t.job_id = ? ORDER BY {order} LIMIT ?"))?;
         let together: i64 = c.query_row(
             "SELECT count(*) FROM jobs WHERE batch = (SELECT batch FROM jobs WHERE id = ?) AND finished IS NULL",
             [id],
             |r| r.get(0),
         )?;
-        (job, q.query_map([id], task_row)?.collect::<Result<Vec<_>, _>>()?, together)
+        // to SQLite, a negative limit is none
+        let limit = limit.map_or(-1, |n| n.max(0));
+        (job, q.query_map([id, limit], task_row)?.collect::<Result<Vec<_>, _>>()?, together)
     };
-    Ok(job.map(|j| {
-        let tasks: Vec<Value> = tasks.into_iter().map(|t| with_eta(&eta.tasks, with_live(app, t))).collect();
-        json!({ "job": with_eta(&eta.jobs, j), "tasks": tasks, "together": together, "paused": app.queue.paused() })
-    }))
+    let tasks: Vec<Value> = tasks.into_iter().map(|t| with_eta(&eta.tasks, with_live(app, t))).collect();
+    Ok(Some(json!({
+        "job": with_eta(&eta.jobs, job), "tasks": tasks, "together": together, "paused": app.queue.paused(),
+    })))
 }
 
 const TASK: &str =

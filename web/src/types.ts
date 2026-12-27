@@ -164,6 +164,7 @@ export interface Queue {
 
 export interface JobDetail {
   job: Job;
+  /** What is going on comes first, then what went wrong. In a finished job they are in the order they were started. */
   tasks: Task[];
   /** Unfinished jobs that were started together, this one included. */
   together: number;

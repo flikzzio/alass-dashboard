@@ -188,7 +188,7 @@ impl Film {
     fn wait(&self, job: i64, states: &[&str]) -> Vec<(String, String, String)> {
         let start = Instant::now();
         loop {
-            let tasks = queue::job(&self.app, job).unwrap().unwrap()["tasks"].as_array().unwrap().clone();
+            let tasks = queue::job(&self.app, job, None).unwrap().unwrap()["tasks"].as_array().unwrap().clone();
             let text = |t: &Value, key: &str| t[key].as_str().unwrap().to_owned();
             if tasks.iter().all(|t| states.contains(&t["state"].as_str().unwrap()) && t["message"] != "") {
                 let log = |t: &Value| queue::log(&self.app, t["id"].as_i64().unwrap()).unwrap().join("\n");

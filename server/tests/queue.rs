@@ -1,7 +1,9 @@
 //! Jobs, batches and what a crash leaves behind, with a real database but without any media.
 
 use alass_dashboard::{
+    api,
     app::App,
+    auth,
     bazarr::Item,
     catalog,
     config::{Config, Tools},
@@ -107,10 +109,27 @@ impl Place {
         queue::add_jobs(&self.app, jobs.collect()).unwrap()
     }
 
+    /// A job with all its tasks, in the order they were added.
+    fn job(&self, id: i64) -> Value {
+        let mut job = queue::job(&self.app, id, None).unwrap().unwrap();
+        job["tasks"].as_array_mut().unwrap().sort_by_key(|t| t["id"].as_i64());
+        job
+    }
+
     fn states(&self, job: i64) -> Vec<(String, String)> {
-        let job = queue::job(&self.app, job).unwrap().unwrap();
         let text = |v: &Value| v.as_str().unwrap().to_owned();
-        job["tasks"].as_array().unwrap().iter().map(|t| (text(&t["action"]), text(&t["state"]))).collect()
+        self.job(job)["tasks"].as_array().unwrap().iter().map(|t| (text(&t["action"]), text(&t["state"]))).collect()
+    }
+
+    /// What a page gets from the server.
+    fn get(&self, path: &str) -> Value {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let url = format!("http://{}/api{path}", listener.local_addr().unwrap());
+        let pages = api::router(self.app.clone());
+        runtime.spawn(async { axum::serve(listener, pages).await });
+        let session = format!("{}={}", auth::COOKIE, auth::new_session(&self.app));
+        ureq::get(url).header("Cookie", session).call().unwrap().body_mut().read_json().unwrap()
     }
 
     fn set(&self, sql: &str) {
@@ -162,11 +181,11 @@ fn a_batch_is_cancelled_as_a_whole() {
     let added = p.add("replace", "manual", &[&[1, 2], &[5, 6]]);
     assert_eq!((added.jobs.len(), added.tasks, added.busy), (2, 4, 0));
     let other = p.add("sync", "manual", &[&[3]]).jobs[0];
-    assert_eq!(queue::job(&p.app, added.jobs[1]).unwrap().unwrap()["together"], 2);
+    assert_eq!(p.job(added.jobs[1])["together"], 2);
     queue::cancel(&p.app, Scope::Batch(added.jobs[1])).unwrap();
     assert!(added.jobs.iter().all(|j| all(&p.states(*j), "cancelled")));
     assert!(all(&p.states(other), "queued"), "another job isn't touched");
-    assert_eq!(queue::job(&p.app, added.jobs[0]).unwrap().unwrap()["together"], 0);
+    assert_eq!(p.job(added.jobs[0])["together"], 0);
 }
 
 #[test]
@@ -189,7 +208,7 @@ fn what_was_replaced_already_is_still_synced() {
     let state = |i: usize| p.states(job)[i].1.clone();
     queue::cancel(&p.app, Scope::Job(job)).unwrap();
     assert_eq!((state(0), state(1), state(2)), ("done".into(), "cancelled".into(), "queued".into()));
-    let task = queue::job(&p.app, job).unwrap().unwrap()["tasks"][2]["id"].as_i64().unwrap();
+    let task = p.job(job)["tasks"][2]["id"].as_i64().unwrap();
     queue::cancel(&p.app, Scope::Task { job, task }).unwrap();
     assert_eq!(state(2), "cancelled", "unless it is cancelled itself");
 }
@@ -239,6 +258,27 @@ fn cancelling_after_a_crash_brings_the_file_back() {
     queue::cancel(&p.app, Scope::Job(job)).unwrap();
     assert_eq!(fs::read_to_string(p.file(1)).unwrap(), "old 1");
     assert!(!p.kept(1), "another try backs up the file it finds then");
+}
+
+/// A job can have thousands of tasks. Its page starts with some of them, which have to be the ones that matter.
+#[test]
+fn a_page_can_ask_for_the_first_tasks_of_a_job() {
+    let p = Place::new();
+    let job = p.add("sync", "manual", &[&[1, 2, 3, 4, 5, 6, 7, 8]]).jobs[0];
+    let states = ["queued", "done", "cancelled", "failed", "running", "skipped", "queued", "done"];
+    for (id, state) in (1..).zip(states) {
+        p.set(&format!("UPDATE tasks SET state = '{state}' WHERE id = {id}"));
+    }
+    let tasks = |query: &str| -> Vec<i64> {
+        let answer = p.get(&format!("/jobs/{job}{query}"));
+        assert_eq!(answer["job"]["total"], 8, "the page tells how many there are");
+        answer["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect()
+    };
+    assert_eq!(tasks("?limit=3"), [5, 4, 1], "what is going on, what went wrong, what waits");
+    assert_eq!(tasks(""), [5, 4, 1, 7, 2, 6, 8, 3]);
+    p.set("UPDATE jobs SET finished = 1");
+    assert_eq!(tasks("?limit=3"), [1, 2, 3], "nothing goes on in a finished job");
+    assert_eq!(tasks(""), [1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 /// Pages work out the time left while the workers empty the queue. All of them need the same locks.
@@ -296,7 +336,7 @@ fn a_task_ends_once_its_result_can_be_saved() {
     p.set("DROP TRIGGER full");
     p.app.queue.wake();
     wait("both tasks", || all(&p.states(job), "failed"));
-    assert!(queue::job(&p.app, job).unwrap().unwrap()["job"]["finished"].is_i64());
+    assert!(p.job(job)["job"]["finished"].is_i64());
     p.app.queue.stop(Duration::from_secs(5));
 }
 
@@ -386,7 +426,7 @@ fn waiting_in_the_queue_is_not_waiting_for_the_video() {
     p.add("sync", "bazarr", &[&[1]]);
     p.set("UPDATE tasks SET created = created - 7200");
     let is = |state: &str, message: &str| {
-        let task = &queue::job(&p.app, 1).unwrap().unwrap()["tasks"][0];
+        let task = &p.job(1)["tasks"][0];
         task["state"] == state && task["message"].as_str().unwrap().contains(message)
     };
     worker::start(&p.app);
@@ -467,7 +507,7 @@ fn replace(wanted: Value, mut then: impl FnMut(&Path, usize) -> u16 + Send + 'st
     let data = json!({ "item": { "kind": "movies", "movie": 1 }, "hi": false, "forced": false }).to_string();
     p.app.db.get().execute("UPDATE tasks SET data = ?", [data]).unwrap();
     worker::start(&p.app);
-    let task = || queue::job(&p.app, 1).unwrap().unwrap()["tasks"][0].clone();
+    let task = || p.job(1)["tasks"][0].clone();
     wait("the replacement", || !["queued", "running"].contains(&task()["state"].as_str().unwrap()));
     p.app.queue.stop(Duration::from_secs(5));
     let text = |key: &str| task()[key].as_str().unwrap().to_owned();

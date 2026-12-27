@@ -101,9 +101,12 @@ function JobRow({ job: j, at, paused = false }: { job: Job; at?: number; paused?
 }
 
 export function JobPage({ id }: { id: number }) {
-  const { data, at, error } = useApi<JobDetail>(`/jobs/${id}`);
-  const [busy, run] = useAction();
   const [all, setAll] = useState(false);
+  const whole = useApi<JobDetail>(all ? `/jobs/${id}` : null);
+  // a job can have thousands of tasks. The first ones stay on the page until all of them are there
+  const start = useApi<JobDetail>(whole.data ? null : `/jobs/${id}?limit=100`);
+  const { data, at, error } = whole.data ? whole : start;
+  const [busy, run] = useAction();
   const back = <Link href="/queue" className="back"><Icon name="back" size={16} />Queue</Link>;
   if (!data) return <>{back}<Loading error={error} /></>;
   const { job: j, tasks, together, paused } = data;
@@ -111,10 +114,6 @@ export function JobPage({ id }: { id: number }) {
     const { tasks: n } = await send<{ tasks: number }>("POST", `/jobs/${id}/retry`);
     if (!n) toast("These subtitles are in the queue already");
   };
-  // what is going on comes first, then what went wrong
-  const rank: Record<TaskState, number> = { running: 0, failed: 1, queued: 2, skipped: 3, cancelled: 4, done: 3 };
-  const sorted = j.finished ? tasks : [...tasks].sort((a, b) => rank[a.state] - rank[b.state] || a.id - b.id);
-  const shown = all ? sorted : sorted.slice(0, 100);
   return (
     <>
       {back}
@@ -136,9 +135,10 @@ export function JobPage({ id }: { id: number }) {
           </section>
         )}
         <ul className="tasks">
-          {shown.map((t) => <TaskCard key={t.id} task={t} at={at} open={tasks.length === 1} />)}
+          {tasks.map((t) => <TaskCard key={t.id} task={t} at={at} open={j.total === 1} />)}
         </ul>
-        {sorted.length > shown.length && <p><Button onClick={() => setAll(true)}>Show all {count(sorted.length, "file")}</Button></p>}
+        {whole.error && <Notice kind="error">{whole.error.message}</Notice>}
+        {j.total > tasks.length && <p><Button disabled={all} onClick={() => setAll(true)}>Show all {count(j.total, "file")}</Button></p>}
       </Page>
     </>
   );

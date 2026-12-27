@@ -596,8 +596,8 @@ async fn jobs(State(app): Shared, Query(q): Query<JobQuery>) -> Answer {
     work(app, move |app| Ok(Json(queue::jobs(&app, q.limit.unwrap_or(50).clamp(1, 500))?))).await
 }
 
-async fn job(State(app): Shared, Path(id): Path<i64>) -> Answer {
-    work(app, move |app| queue::job(&app, id)?.map(Json).ok_or_else(|| not_found("This job"))).await
+async fn job(State(app): Shared, Path(id): Path<i64>, Query(q): Query<JobQuery>) -> Answer {
+    work(app, move |app| queue::job(&app, id, q.limit)?.map(Json).ok_or_else(|| not_found("This job"))).await
 }
 
 async fn task_log(State(app): Shared, Path(id): Path<i64>) -> Answer {
