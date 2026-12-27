@@ -54,6 +54,8 @@ pub fn file(models: &std::path::Path, name: &str) -> PathBuf {
 }
 
 static DOWNLOAD: Mutex<()> = Mutex::new(());
+/// A download that brings nothing for this long has stalled. All syncs wait for it.
+const SILENCE: Duration = Duration::from_secs(60);
 
 /// The model's file, downloading it first if it isn't there yet.
 pub fn ensure(ctx: &Ctx, wanted: &SpeechModel) -> Result<PathBuf> {
@@ -66,27 +68,71 @@ pub fn ensure(ctx: &Ctx, wanted: &SpeechModel) -> Result<PathBuf> {
     ctx.note(format!("Downloading the {} speech model ({} MB), only needed once", model.name, model.size / 1_000_000));
     fs::create_dir_all(ctx.models)?;
     let url = format!("{SOURCE}/ggml-{}-q8_0.bin", model.name);
+    let mut tmp = tempfile::Builder::new().prefix(".model-").tempfile_in(ctx.models)?;
+    let (size, sum) = download(&url, SILENCE, &mut tmp, || ctx.check())?;
+    ensure!(size == model.size && sum == model.sha256, "the downloaded speech model is damaged");
+    tmp.as_file().sync_all()?;
+    tmp.persist(&path)?;
+    Ok(path)
+}
+
+/// Downloads a file and returns its size and checksum. Gives up after a time of `silence`, or when `go_on` fails.
+fn download(
+    url: &str,
+    silence: Duration,
+    to: &mut impl Write,
+    go_on: impl Fn() -> Result<()>,
+) -> Result<(u64, String)> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(silence))
         .build()
         .into();
-    let mut body = agent.get(&url).call().context("could not download the speech model")?.into_body().into_reader();
-    let mut tmp = tempfile::Builder::new().prefix(".model-").tempfile_in(ctx.models)?;
+    let mut body = agent.get(url).call().context("could not download the speech model")?.into_body().into_reader();
     let (mut hash, mut size, mut buf) = (Sha256::new(), 0u64, vec![0; 1 << 16]);
     loop {
-        ctx.check()?;
+        go_on()?;
         let n = body.read(&mut buf).context("the speech model download was interrupted")?;
         if n == 0 {
             break;
         }
         hash.update(&buf[..n]);
-        tmp.write_all(&buf[..n])?;
+        to.write_all(&buf[..n])?;
         size += n as u64;
     }
-    let sum: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    ensure!(size == model.size && sum == model.sha256, "the downloaded speech model is damaged");
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path)?;
-    Ok(path)
+    Ok((size, hash.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+        time::Instant,
+    };
+
+    /// Serves one download that breaks off after three bytes, with the connection left open for a while.
+    #[test]
+    fn a_stalled_download_ends() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model.bin", server.local_addr().unwrap());
+        let (over, wait) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            BufReader::new(&client).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).for_each(drop);
+            client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc").unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        });
+        let (start, mut got) = (Instant::now(), Vec::new());
+        let e = download(&url, Duration::from_millis(300), &mut got, || Ok(())).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10), "it took {:?}", start.elapsed());
+        assert!(e.to_string().contains("was interrupted"), "{e:#}");
+        assert_eq!(got, b"abc");
+        drop(over);
+        server.join().unwrap();
+    }
 }
