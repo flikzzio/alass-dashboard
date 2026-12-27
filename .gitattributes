@@ -1,3 +1,7 @@
 * text=auto eol=lf
 *.mkv binary
 *.speech binary
+*.png binary
+
+# the tests aren't part of the image, so GitHub's language bar leaves them out
+e2e/** -linguist-detectable
