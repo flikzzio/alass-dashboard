@@ -216,23 +216,34 @@ function onEvent({ type, data }: ServerEvent) {
 }
 
 export function listen() {
-  const source = new EventSource("/api/events");
+  let source: EventSource;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let lost = false;
-  source.onmessage = (e) => onEvent(JSON.parse(e.data));
-  source.onerror = () => {
-    lost = true;
-    offline.set(true);
+  const open = () => {
+    source = new EventSource("/api/events");
+    source.onmessage = (e) => onEvent(JSON.parse(e.data));
+    source.onerror = () => {
+      lost = true;
+      offline.set(true);
+      if (source.readyState !== EventSource.CLOSED) return;
+      // the browser gives up after an error page, such as a proxy's while the container restarts. The refresh is there
+      // to notice that a login is needed by now.
+      retry = setTimeout(open, 5000);
+      refresh();
+    };
+    source.onopen = () => {
+      offline.set(false);
+      if (lost) refresh();
+      lost = false;
+    };
   };
-  source.onopen = () => {
-    offline.set(false);
-    if (lost) refresh();
-    lost = false;
-  };
+  open();
   const shown = () => {
     if (!document.hidden) for (const [path, i] of cache) if (i.stale && i.users.size) void load(path);
   };
   document.addEventListener("visibilitychange", shown);
   return () => {
+    clearTimeout(retry);
     source.close();
     document.removeEventListener("visibilitychange", shown);
   };
