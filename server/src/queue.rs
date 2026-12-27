@@ -290,6 +290,11 @@ pub fn add_task(c: &Connection, job: i64, priority: i64, t: NewTask) -> Result<b
 
 /// Waits for the next task of a lane. None when the service is stopping.
 pub fn next(app: &App, lane: &str) -> Option<(Task, Arc<Live>)> {
+    next_by(app, lane, now)
+}
+
+/// The same by another clock.
+pub fn next_by(app: &App, lane: &str, clock: impl Fn() -> i64) -> Option<(Task, Arc<Live>)> {
     let mut s = app.queue.state.lock().unwrap();
     loop {
         if s.stopping {
@@ -297,7 +302,9 @@ pub fn next(app: &App, lane: &str) -> Option<(Task, Arc<Live>)> {
         }
         let mut sleep = None;
         if !s.paused {
-            match claim(app, lane) {
+            // the same time for both: what becomes ready in between would be too early for one and too late for the other
+            let now = clock();
+            match claim(app, lane, now) {
                 Ok(Some(task)) => {
                     let live = Arc::new(Live {
                         cancel: Default::default(),
@@ -309,7 +316,7 @@ pub fn next(app: &App, lane: &str) -> Option<(Task, Arc<Live>)> {
                     app.emit("task", json!({ "id": task.id, "job": task.job, "state": "running" }));
                     return Some((task, live));
                 }
-                Ok(None) => sleep = next_ready(app, lane).unwrap_or(Some(60)),
+                Ok(None) => sleep = next_ready(app, lane, now).unwrap_or(Some(60)),
                 Err(e) => {
                     eprintln!("could not read the queue: {e:#}");
                     sleep = Some(60);
@@ -323,9 +330,8 @@ pub fn next(app: &App, lane: &str) -> Option<(Task, Arc<Live>)> {
     }
 }
 
-fn claim(app: &App, lane: &str) -> Result<Option<Task>> {
+fn claim(app: &App, lane: &str, now: i64) -> Result<Option<Task>> {
     let c = app.db.get();
-    let now = now();
     // two subtitles of one video share its transcript, so the second waits for the first
     let task = c
         .prepare_cached(
@@ -361,14 +367,14 @@ fn claim(app: &App, lane: &str) -> Result<Option<Task>> {
 }
 
 /// Seconds until a task that was put off may start.
-fn next_ready(app: &App, lane: &str) -> Result<Option<i64>> {
+fn next_ready(app: &App, lane: &str, now: i64) -> Result<Option<i64>> {
     let c = app.db.get();
     let ready: Option<i64> = c.query_row(
         "SELECT min(ready) FROM tasks WHERE state = 'queued' AND lane = ?1 AND ready > ?2",
-        params![lane, now()],
+        params![lane, now],
         |r| r.get(0),
     )?;
-    Ok(ready.map(|r| r - now()))
+    Ok(ready.map(|r| r - now))
 }
 
 /// Adds a line to a running task's log.

@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -292,6 +292,23 @@ fn open_tasks_are_counted_in_all_jobs() {
     p.set("UPDATE tasks SET state = 'failed' WHERE id = 2");
     let queue = p.get("/jobs?limit=3");
     assert_eq!((queue["jobs"].as_array().unwrap().len(), &queue["open"]), (3, &json!(7)));
+}
+
+/// The queue looks for a task that may start and then for the next one that will. It must not matter that a new second
+/// begins in between, which is what this clock does every time.
+#[test]
+fn a_task_that_becomes_ready_between_two_looks_is_not_missed() {
+    let p = Place::new();
+    let job = p.add("sync", "manual", &[&[1]]).jobs[0];
+    p.set("UPDATE tasks SET ready = 101");
+    let app = p.app.clone();
+    thread::spawn(move || {
+        let clock = AtomicI64::new(100);
+        if let Some((task, live)) = queue::next_by(&app, "sync", || clock.fetch_add(1, Relaxed)) {
+            queue::finish(&app, &task, &live, End::Done, "").unwrap();
+        }
+    });
+    wait("the task", || all(&p.states(job), "done"));
 }
 
 /// Pages work out the time left while the workers empty the queue. All of them need the same locks.
