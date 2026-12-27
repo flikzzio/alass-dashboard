@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A video is left alone until it hasn't changed for this long (seconds).
@@ -32,6 +32,8 @@ const SETTLED: i64 = 60;
 const PATIENCE: i64 = 90 * 60;
 /// How long Bazarr gets to come up with another subtitle.
 const SEARCH_LIMIT: i64 = 20 * 60;
+/// How long it may go without a proper answer meanwhile, such as during a restart.
+const NO_ANSWER: Duration = Duration::from_secs(5 * 60);
 /// Finished jobs are deleted after this time.
 const MEMORY: i64 = 30 * 86400;
 
@@ -447,7 +449,7 @@ impl Search<'_> {
         let language = self.task.language.clone();
         let folder = self.app.folder("backups");
         let mut gone = false;
-        ask(
+        let answer = ask(
             self.live,
             move || Bazarr::of(&l).blacklist(item, &provider, &id, &language, &remote),
             || {
@@ -456,7 +458,12 @@ impl Search<'_> {
                     || files::stamp(path).is_ok_and(|s| s != kept.stamp);
                 gone
             },
-        )?;
+        );
+        match answer {
+            // the file was deleted, so the search is on, even if the answer got lost
+            Err(e) if gone && !e.is::<Cancelled>() => self.note(&format!("Bazarr didn't confirm that: {e:#}")),
+            answer => answer?,
+        }
         Ok(true)
     }
 
@@ -487,9 +494,17 @@ impl Search<'_> {
         Ok(new.pop().map(|(_, path)| path))
     }
 
+    /// The file that has arrived, and whether Bazarr is still at work.
+    fn look(&self) -> Result<(Option<PathBuf>, bool)> {
+        let found = self.arrived()?;
+        let busy = found.is_none() && Bazarr::of(self.library).busy()?;
+        Ok((found, busy))
+    }
+
     /// Waits until a subtitle arrives. None if Bazarr's queue stays empty without one.
     fn wait(&self) -> Result<Option<PathBuf>> {
         let mut quiet = 0;
+        let mut silent: Option<Instant> = None;
         while db::now() - self.task.started < SEARCH_LIMIT {
             for _ in 0..20 {
                 if self.live.cancel.load(Relaxed) {
@@ -497,11 +512,24 @@ impl Search<'_> {
                 }
                 thread::sleep(Duration::from_millis(200));
             }
-            if let Some(path) = self.arrived()? {
-                return Ok(Some(path));
+            let (found, busy) = match (self.look(), silent) {
+                (Ok(seen), _) => seen,
+                (Err(e), Some(since)) if since.elapsed() > NO_ANSWER => return Err(e),
+                // the search goes on without an answer
+                (Err(e), since) => {
+                    if since.is_none() {
+                        self.note(&format!("Asking again soon: {e:#}"));
+                    }
+                    silent = since.or_else(|| Some(Instant::now()));
+                    continue;
+                }
+            };
+            silent = None;
+            if found.is_some() {
+                return Ok(found);
             }
             // Bazarr shows a search in its queue a moment after it was asked
-            quiet = if Bazarr::of(self.library).busy()? { 0 } else { quiet + 1 };
+            quiet = if busy { 0 } else { quiet + 1 };
             if quiet == 3 {
                 return Ok(None);
             }

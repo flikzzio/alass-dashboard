@@ -13,9 +13,9 @@ use alass_dashboard::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -81,11 +81,11 @@ impl Place {
         place
     }
 
-    /// Connects the first library with the Bazarr below.
-    fn connect(&self) {
+    /// Connects the first library with a Bazarr.
+    fn connect(&self, url: String) {
         let folders = json!([["/movies", self.dir.path().to_string_lossy()]]).to_string();
         let c = self.app.db.get();
-        c.execute("UPDATE libraries SET url = ?, folders = ? WHERE id = 1", [bazarr(), folders]).unwrap();
+        c.execute("UPDATE libraries SET url = ?, folders = ? WHERE id = 1", [url, folders]).unwrap();
     }
 
     fn file(&self, id: i64) -> PathBuf {
@@ -300,36 +300,47 @@ fn a_task_ends_once_its_result_can_be_saved() {
     p.app.queue.stop(Duration::from_secs(5));
 }
 
-/// A Bazarr with one film, for which it has downloaded a subtitle.
-fn bazarr() -> String {
+/// A server that answers every request with what it is told to for a "METHOD /path".
+fn serve(mut answer: impl FnMut(&str) -> (u16, Value) + Send + 'static) -> String {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.local_addr().unwrap());
     thread::spawn(move || {
         for mut client in server.incoming().flatten() {
-            let lines = BufReader::new(&client).lines().map_while(Result::ok).take_while(|l| !l.is_empty());
-            let request: Vec<String> = lines.collect();
-            let subtitle = "/movies/1.en.srt";
-            let data = match request[0].split([' ', '?']).nth(1).unwrap() {
-                "/api/movies/history" => json!([{ "action": 1, "radarrId": 1, "subtitles_path": subtitle }]),
-                "/api/movies" => json!([{
-                    "radarrId": 1, "title": "Film", "path": "/movies/film.mkv",
-                    "subtitles": [{ "name": "English", "code2": "en", "path": subtitle }],
-                }]),
-                _ => json!([]),
-            };
+            let mut reader = BufReader::new(&client);
+            let lines = reader.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty());
+            let request: Vec<String> = lines.map(|l| l.to_lowercase()).collect();
+            let length = request.iter().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+            reader.take(length).read_to_end(&mut Vec::new()).unwrap();
+            let (status, data) = answer(request[0].split([' ', '?']).take(2).collect::<Vec<_>>().join(" ").as_str());
             let body = json!({ "data": data }).to_string();
-            let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+            let head = format!("HTTP/1.1 {status} -\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
             client.write_all((head + &body).as_bytes()).unwrap();
         }
     });
     url
 }
 
+/// A Bazarr with one film, for which it has downloaded a subtitle.
+fn bazarr() -> String {
+    let subtitle = "/movies/1.en.srt";
+    serve(move |request| match request {
+        "get /api/movies/history" => (200, json!([{ "action": 1, "radarrId": 1, "subtitles_path": subtitle }])),
+        "get /api/movies" => (
+            200,
+            json!([{
+                "radarrId": 1, "title": "Film", "path": "/movies/film.mkv",
+                "subtitles": [{ "name": "English", "code2": "en", "path": subtitle }],
+            }]),
+        ),
+        _ => (200, json!([])),
+    })
+}
+
 /// Catching up is for downloads that Bazarr didn't tell us about. One whose sync has ended isn't, whatever the end was.
 #[test]
 fn catching_up_brings_nothing_back() {
     let p = Place::new();
-    p.connect();
+    p.connect(bazarr());
     let downloaded = |seconds_ago: u64| {
         let file = fs::File::options().write(true).open(p.file(1)).unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(seconds_ago)).unwrap();
@@ -391,7 +402,7 @@ fn waiting_in_the_queue_is_not_waiting_for_the_video() {
 #[test]
 fn subtitles_that_are_gone_are_forgotten() {
     let p = Place::new();
-    p.connect();
+    p.connect(bazarr());
     p.set("INSERT INTO results (subtitle_id, at, status, message) VALUES (2, 0, 'synced', '')");
     let l = library::get(&p.app.db, 1).unwrap().unwrap();
     let ways: [(&str, &dyn Fn()); 3] = [
@@ -416,4 +427,67 @@ fn subtitles_that_are_gone_are_forgotten() {
         // Bazarr lists the first, and the second has a result
         assert_eq!(left, [(1, true), (2, false)], "{way}");
     }
+}
+
+/// Replaces the subtitle of a film. From the request on that makes Bazarr delete it, `then` gets the folder and the
+/// number of each request, and tells the status of the answer. `wanted` is what the film lacks before.
+fn replace(wanted: Value, mut then: impl FnMut(&Path, usize) -> u16 + Send + 'static) -> (Place, String, String) {
+    let p = Place::new();
+    let dir = p.dir.path().to_owned();
+    let mut asked = None;
+    p.connect(serve(move |request| {
+        if request == "post /api/movies/blacklist" {
+            fs::remove_file(dir.join("1.en.srt")).unwrap();
+            asked = Some(0);
+        }
+        let status = asked.as_mut().map_or(200, |n| {
+            *n += 1;
+            then(&dir, *n - 1)
+        });
+        let there = |name: &str| dir.join(name).exists();
+        let data = match request {
+            "get /api/movies" => {
+                let one = |hi: bool, path: &str| json!({ "code2": "en", "hi": hi, "path": path });
+                let subtitles = [(false, "/movies/1.en.srt"), (true, "/movies/1.en.hi.srt")];
+                let subtitles = subtitles.iter().filter(|(_, path)| there(&path[8..])).map(|(hi, path)| one(*hi, path));
+                json!([{
+                    "radarrId": 1, "title": "Film", "path": "/movies/1.mkv",
+                    "subtitles": subtitles.collect::<Vec<_>>(), "missing_subtitles": wanted,
+                }])
+            }
+            "get /api/movies/history" => json!([{
+                "action": 1, "radarrId": 1, "subtitles_path": "/movies/1.en.srt", "provider": "p", "subs_id": "1",
+            }]),
+            "get /api/system/jobs" => json!([{ "status": "running" }]),
+            _ => json!([]),
+        };
+        (status, data)
+    }));
+    p.add("replace", "manual", &[&[1]]);
+    let data = json!({ "item": { "kind": "movies", "movie": 1 }, "hi": false, "forced": false }).to_string();
+    p.app.db.get().execute("UPDATE tasks SET data = ?", [data]).unwrap();
+    worker::start(&p.app);
+    let task = || queue::job(&p.app, 1).unwrap().unwrap()["tasks"][0].clone();
+    wait("the replacement", || !["queued", "running"].contains(&task()["state"].as_str().unwrap()));
+    p.app.queue.stop(Duration::from_secs(5));
+    let text = |key: &str| task()[key].as_str().unwrap().to_owned();
+    let (state, message) = (text("state"), text("message"));
+    (p, state, message)
+}
+
+/// Bazarr goes on searching when it doesn't answer for a moment, so the wait for its find must go on as well.
+#[test]
+fn a_replacement_survives_failed_answers() {
+    let (p, state, message) = replace(json!([]), |dir, n| match n {
+        // the ban, then looks that ask for the film, and for the queue if there is nothing new
+        0 | 1 | 3 => {
+            if n == 3 {
+                fs::write(dir.join("1.en.srt"), "new").unwrap();
+            }
+            500
+        }
+        _ => 200,
+    });
+    assert_eq!(state, "done", "{message}");
+    assert_eq!(fs::read_to_string(p.file(1)).unwrap(), "new");
 }
