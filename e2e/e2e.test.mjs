@@ -7,7 +7,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { request } from "node:http";
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startBazarr } from "./bazarr.mjs";
 
@@ -35,6 +35,8 @@ function off(path) {
 
 let cookie = "", csrf = "", token = "", library, bazarr;
 let found = null; // what the next search in Bazarr turns up
+let delay = () => 0; // how long it takes
+let loft; // a second library, with a newer Bazarr that never finds anything
 
 async function call(method, path, body, headers = {}) {
   const res = await fetch(`${URL_}/api${path}`, {
@@ -72,7 +74,7 @@ async function connect() {
   csrf = (await res.json()).csrf;
 }
 async function subtitle(path) {
-  const { rows } = await ok("GET", `/subtitles?q=${encodeURIComponent(path)}`);
+  const { rows } = await ok("GET", `/subtitles?library=${library}&q=${encodeURIComponent(path)}`);
   assert.equal(rows.length, 1, `${path} is listed once`);
   return ok("GET", `/subtitles/${rows[0].id}`);
 }
@@ -90,11 +92,11 @@ before(async () => {
   writeFileSync(join(season, "Tears & Steel - S01E01 - Part 1 [WEBDL-1080p].en.srt"), golden("en.late.srt"));
   writeFileSync(join(season, "Tears & Steel - S01E02 - Part 2 [WEBDL-1080p].de.srt"), golden("de.early.srt"));
   writeFileSync(join(film, "Tears of Steel (2012).en.srt"), golden("en.cut.srt"));
-  bazarr = await startBazarr({ tv, movies, port: +new URL(BAZARR).port, find: () => found });
+  bazarr = await startBazarr({ tv, movies, port: +new URL(BAZARR).port, find: () => found, delay: (v) => delay(v) });
   await until("the server", () => fetch(`${URL_}/healthz`).then((r) => r.ok, () => false), 60);
   await connect();
 });
-after(() => bazarr?.close());
+after(() => { bazarr?.close(); loft?.close(); });
 
 test("strangers are kept out", async () => {
   const bare = async (path, init) => { const r = await fetch(`${URL_}/api${path}`, init); await r.text(); return r.status; };
@@ -121,7 +123,7 @@ test("a library is set up", async () => {
   const wrong = await call("POST", "/libraries/check", { url: BAZARR, api_key: "nope" });
   assert.match(wrong.data.error, /refused the API key/);
   const check = await ok("POST", "/libraries/check", { url: BAZARR, api_key: bazarr.key });
-  assert.deepEqual([check.version, check.series, check.movies], ["1.5.6", 1, 1]);
+  assert.deepEqual([check.version, check.series, check.movies], ["1.5.3", 1, 1]);
   if (MEDIA_IN === "/media") {
     assert.deepEqual(check.folders, [{ remote: "/tv", local: "/media/TV Shows/1080p" }, { remote: "/movies", local: "/media/Films" }]);
   }
@@ -232,7 +234,7 @@ test("the old subtitle comes back when there is no other", async () => {
   const { id } = await ok("POST", "/jobs", { action: "replace", library, kind: "series", title: 1, subtitles: [s.id] });
   const { tasks } = await jobDone(id);
   assert.deepEqual([tasks.length, tasks[0].state], [1, "skipped"], tasks[0].message);
-  assert.match(tasks[0].message, /the old one was put back/);
+  assert.match(tasks[0].message, /the old one was kept/);
   assert.deepEqual(readFileSync(E1_FILE), golden("en.pal.srt"));
 });
 
@@ -274,6 +276,127 @@ test("a new key replaces the old one", async () => {
   token = (await ok("POST", "/settings/token", {})).token;
   assert.equal((await hook(`${E1}.mkv`, `${E1}.en.srt`, old)).status, 401);
   assert.equal((await hook("/other/a.mkv", "/other/a.srt")).status, 422);
+});
+
+const FILM = "/movies/Tears of Steel (2012)/Tears of Steel (2012)";
+const FILM_FILE = join(film, "Tears of Steel (2012).en.srt");
+const LOFT_FILE = join(MEDIA, "Loft", "Films", "Tears of Steel (2012)", "Tears of Steel (2012).en.srt");
+
+/** Makes subtitles count as still off, the way the old script's log can. */
+async function stillOff(id, ...paths) {
+  const at = new Date(Date.now() + 2000).toISOString().slice(0, 19).replace("T", " ");
+  const { added } = await ok("POST", `/libraries/${id}/import?offset=0`, paths.map((p) => `${at} REJECT still off err=2.10s bad=4/5 210s shifts=[ ] ${p}.en.srt\n`).join(""));
+  assert.equal(added, paths.length);
+}
+/** Watches a file and tells for how long it was gone at most, in ms. */
+function watch(path) {
+  let gone = 0, longest = 0;
+  const timer = setInterval(() => {
+    if (existsSync(path)) gone = 0;
+    else longest = Math.max(longest, Date.now() - (gone ||= Date.now()));
+  }, 5);
+  return () => { clearInterval(timer); return longest; };
+}
+const problems = async (query = "") => (await ok("GET", `/problems${query}`)).map((p) => [p.name, p.total, p.busy, p.unknown]);
+const modified = (path) => Math.floor(statSync(path).mtimeMs);
+const same = (path, was) => { assert.deepEqual(readFileSync(path), was.text); assert.equal(modified(path), was.at); };
+const now = (path) => ({ text: readFileSync(path), at: modified(path) });
+
+test("everything with a problem is replaced at once, and nothing is lost if there is no other", async () => {
+  video(join(LOFT_FILE, ".."), "Tears of Steel (2012).mkv");
+  let first = golden("en.cut.srt");
+  loft = await startBazarr({
+    tv: join(MEDIA, "Loft", "TV"), movies: join(MEDIA, "Loft", "Films"), port: +new URL(BAZARR).port + 1, queued: true,
+    find: () => first, delay: () => 3000,
+  });
+  loft.download(new URLSearchParams({ radarrid: 1, language: "en" }));
+  first = null;
+  const url = BAZARR.replace(/\d+$/, (p) => +p + 1);
+  loft.id = (await ok("POST", "/libraries", { name: "Loft", url, api_key: loft.key, folders: [["/movies", `${MEDIA_IN}/Loft/Films`]] })).id;
+  await until("the refresh", async () => (await ok("GET", "/libraries")).every((l) => l.refreshed && !l.refreshing));
+
+  found = golden("en.pal.srt");
+  bazarr.download(new URLSearchParams({ radarrid: 1, language: "en" }));
+  await stillOff(library, FILM);
+  await stillOff(loft.id, FILM);
+  assert.deepEqual(await problems(), [["Home", 1, 0, 0], ["Loft", 1, 0, 0]]);
+  assert.deepEqual(await problems(`?library=${library}`), [["Home", 1, 0, 0]]);
+  assert.deepEqual(await problems("?q=nothing+like+it"), []);
+
+  found = golden("en.early.srt");
+  delay = () => 3000;
+  const old = now(LOFT_FILE), calls = loft.calls.length;
+  const gone = [watch(FILM_FILE), watch(LOFT_FILE)];
+  const added = await ok("POST", "/problems", { action: "replace" });
+  assert.deepEqual([added.jobs, added.added, added.busy, added.unknown], [2, 2, 0, 0]);
+  assert.deepEqual((await problems()).map((p) => p[2]), [1, 1], "they are being worked on");
+  const again = await ok("POST", "/problems", { action: "sync" });
+  assert.deepEqual([again.id, again.busy], [null, 2], "not synced and replaced at once");
+
+  const { jobs } = await ok("GET", "/jobs");
+  const batch = jobs.filter((j) => j.batch === added.id);
+  assert.deepEqual(batch.map((j) => [j.library, j.action, j.total]).sort(), [["Home", "replace", 1], ["Loft", "replace", 1]]);
+  const [home, up] = ["Home", "Loft"].map((n) => batch.find((j) => j.library === n).id);
+  assert.deepEqual((await jobDone(home)).tasks.map((t) => [t.action, t.state]), [["replace", "done"], ["sync", "done"]]);
+  const { tasks } = await jobDone(up);
+  const longest = gone.map((stop) => stop());
+  assert.deepEqual([tasks.length, tasks[0].state], [1, "skipped"], tasks[0].message);
+  assert.ok(off(FILM_FILE).median < 0.35);
+  same(LOFT_FILE, old);
+  assert.ok(longest.every((ms) => ms < 1000), `missing for ${longest} ms during searches of 3 s`);
+  assert.deepEqual(loft.calls.slice(calls).filter((c) => /blacklist|subtitles/.test(c)), ["POST /api/movies/blacklist", "PATCH /api/movies/subtitles"]);
+  assert.deepEqual(await problems(), [["Loft", 1, 0, 0]], "what was fixed is no problem any more");
+});
+
+test("cancelling halfway leaves every subtitle old or fully replaced", async () => {
+  delay = () => 0;
+  found = golden("en.pal.srt");
+  bazarr.download(new URLSearchParams({ seriesid: 1, episodeid: 1101, language: "en" }));
+  bazarr.download(new URLSearchParams({ radarrid: 1, language: "en" }));
+  await stillOff(library, E1, FILM);
+  delay = (v) => (v === `${FILM}.mkv` ? 8000 : 0);
+  found = golden("en.early.srt");
+  const old = [now(FILM_FILE), now(LOFT_FILE)];
+  const { id, added } = await ok("POST", "/problems", { action: "replace" });
+  assert.equal(added, 3);
+  const jobs = (await ok("GET", "/jobs")).jobs.filter((j) => j.batch === id);
+  assert.ok(jobs.every((j) => j.eta > 0), `the time left is known: ${jobs.map((j) => j.eta)}`);
+  const home = jobs.find((j) => j.library === "Home").id, up = jobs.find((j) => j.library === "Loft").id;
+  const calls = () => bazarr.calls.filter((c) => c === "POST /api/movies/blacklist").length;
+  const before = calls();
+  await until("the film's search", () => calls() > before);
+  await new Promise((r) => setTimeout(r, 500));
+  found = null;
+  await ok("POST", `/jobs/${home}/cancel?batch=true`, {});
+  const { tasks } = await jobDone(home);
+  const states = tasks.map((t) => [t.label.includes("S01E01"), t.action, t.state]);
+  assert.deepEqual(states, [[true, "replace", "done"], [false, "replace", "cancelled"], [true, "sync", "done"]], JSON.stringify(tasks));
+  assert.equal((await jobDone(up)).tasks[0].state, "cancelled");
+  assert.ok(off(E1_FILE).median < 0.35);
+  same(FILM_FILE, old[0]);
+  same(LOFT_FILE, old[1]);
+});
+
+test("a subtitle is still there after the container is killed during its search", { skip: !CONTAINER }, async () => {
+  delay = () => 0;
+  found = golden("en.pal.srt");
+  bazarr.download(new URLSearchParams({ radarrid: 1, language: "en" }));
+  found = null;
+  delay = () => 8000;
+  const old = now(FILM_FILE), s = await subtitle("Steel (2012).en.srt");
+  const { id } = await ok("POST", "/jobs", { action: "replace", library, kind: "movies", title: 1, subtitles: [s.id] });
+  const banned = bazarr.calls.length;
+  await until("the search", () => bazarr.calls.slice(banned).includes("POST /api/movies/blacklist"));
+  await new Promise((r) => setTimeout(r, 500));
+  docker("kill", CONTAINER);
+  same(FILM_FILE, old);
+  rmSync(FILM_FILE); // as if it had been killed right after Bazarr deleted the file
+  delay = () => 0;
+  docker("start", CONTAINER);
+  await until("the server", () => fetch(`${URL_}/healthz`).then((r) => r.ok, () => false), 60);
+  same(FILM_FILE, old);
+  assert.equal((await jobDone(id)).tasks[0].state, "skipped");
+  same(FILM_FILE, old);
 });
 
 test("work continues after the container is killed", { skip: !CONTAINER }, async () => {

@@ -12,9 +12,13 @@ const VIDEO = /\.mkv$/;
  * @param {string} o.tv     folder with shows, known to Bazarr as /tv
  * @param {string} o.movies folder with films, known to Bazarr as /movies
  * @param {(video: string, language: string) => string | Buffer | null} o.find what a search turns up
+ * @param {(video: string) => number} o.delay how long a search takes, in ms
+ * @param {boolean} o.queued searches wait in a queue, and after a ban only happen if the file is still missing, as in
+ *   newer versions. Otherwise they are over before Bazarr answers.
  */
-export function startBazarr({ tv, movies, key = "bazarr-key", port = 0, find = () => null, wanted = ["en", "de"] }) {
+export function startBazarr({ tv, movies, key = "bazarr-key", port = 0, find = () => null, delay = () => 0, queued = false, wanted = ["en", "de"] }) {
   const calls = [];
+  const jobs = [];
   const history = [];
   const dirs = (d) => (existsSync(d) ? readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name) : []).sort();
   const real = (p) => p.replace(/^\/tv/, tv).replace(/^\/movies/, movies);
@@ -78,6 +82,19 @@ export function startBazarr({ tv, movies, key = "bazarr-key", port = 0, find = (
       subtitles_path: path, provider: "opensubtitlescom", subs_id: String(history.length + 1), action: 1, blacklisted: false,
     });
   }
+  async function search(q, unlessThere) {
+    const video = item(q).path;
+    const work = async () => {
+      if (unlessThere && existsSync(real(video.replace(VIDEO, `.${q.get("language")}.srt`)))) return;
+      const ms = delay(video);
+      if (ms) await new Promise((r) => setTimeout(r, ms));
+      download(q);
+    };
+    if (!queued) return work();
+    const job = { status: "pending" };
+    jobs.push(job);
+    setTimeout(async () => { job.status = "running"; await work(); job.status = "completed"; }, 300);
+  }
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://bazarr");
@@ -94,18 +111,18 @@ export function startBazarr({ tv, movies, key = "bazarr-key", port = 0, find = (
     calls.push(`${req.method} ${url.pathname}`);
     const only = (list, field, name) => { const ids = q.getAll(name).map(Number); return ids.length ? list.filter((x) => ids.includes(x[field])) : list; };
     switch (`${req.method} ${url.pathname}`) {
-      case "GET /api/system/status": return send(200, { data: { bazarr_version: "1.5.6" } });
-      case "GET /api/system/jobs": return send(200, { data: [] });
+      case "GET /api/system/status": return send(200, { data: { bazarr_version: queued ? "1.6.2" : "1.5.3" } });
+      case "GET /api/system/jobs": return queued ? send(200, { data: jobs }) : send(404, "not found");
       case "GET /api/series": return send(200, { data: shows(), total: 0 });
       case "GET /api/episodes": return send(200, { data: only(only(episodes(), "sonarrSeriesId", "seriesid[]"), "sonarrEpisodeId", "episodeid[]") });
       case "GET /api/movies": return send(200, { data: only(films(), "radarrId", "radarrid[]") });
       case "GET /api/episodes/history": return send(200, { data: history.filter((h) => h.sonarrEpisodeId && (!q.has("episodeid") || h.sonarrEpisodeId === +q.get("episodeid"))) });
       case "GET /api/movies/history": return send(200, { data: history.filter((h) => h.radarrId && (!q.has("radarrid") || h.radarrId === +q.get("radarrid"))) });
-      case "PATCH /api/episodes/subtitles": case "PATCH /api/movies/subtitles": download(q); return send(204);
+      case "PATCH /api/episodes/subtitles": case "PATCH /api/movies/subtitles": await search(q, false); return send(204);
       case "POST /api/episodes/blacklist": case "POST /api/movies/blacklist":
         rmSync(real(q.get("subtitles_path")));
         history.find((h) => h.subs_id === q.get("subs_id")).blacklisted = true;
-        download(q);
+        await search(q, true);
         return send(200);
       case "PATCH /api/series": case "PATCH /api/movies": return send(204);
       default: return send(404, "not found");
