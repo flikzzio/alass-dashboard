@@ -119,8 +119,7 @@ impl Running {
             return Err(anyhow!("{} took too long and was stopped", self.name));
         }
         if !status.success() {
-            let why = said.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no message").trim();
-            return Err(anyhow!("{} failed: {why}", self.name));
+            return Err(anyhow!("{} failed: {}", self.name, reason(status, &said)));
         }
         Ok(())
     }
@@ -155,6 +154,16 @@ fn kill(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Why a tool has failed: the last thing it said, or else how it ended.
+fn reason(status: ExitStatus, said: &str) -> String {
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL) {
+        return "it was killed, maybe because the memory ran out".into();
+    }
+    let last = said.lines().rfind(|l| !l.trim().is_empty());
+    last.map_or_else(|| status.to_string(), |l| l.trim().into())
+}
+
 /// The end of a tool's error output.
 fn tail(mut stderr: ChildStderr) -> String {
     let mut kept = Vec::new();
@@ -178,4 +187,18 @@ pub fn output(ctx: &Ctx, mut command: Command, limit: Duration) -> Result<String
     }
     run.finish()?;
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_always_has_a_reason() {
+        let after = |script: &str, said: &str| reason(Command::new("sh").args(["-c", script]).status().unwrap(), said);
+        assert_eq!(after("exit 3", "loading\n no such file \n\n"), "no such file");
+        assert_eq!(after("exit 3", "\n"), "exit status: 3");
+        // the kernel does this when there is no memory left
+        assert_eq!(after("kill -KILL $$", "loading"), "it was killed, maybe because the memory ran out");
+    }
 }
