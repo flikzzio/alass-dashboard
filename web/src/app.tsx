@@ -80,14 +80,13 @@ function Main() {
 function Side({ libraries, current }: { libraries: Library[]; current: Library }) {
   const [path, go] = useLocation();
   const { data: queue, at } = useApi<Queue>("/jobs?limit=30");
-  const open = queue?.jobs.reduce((n, j) => n + j.queued + j.running, 0) ?? 0;
   const kind = path.match(/^\/library\/\d+\/(\w+)/)?.[1];
   const links: [string, IconName, string, number?][] = [
     ["/", "overview", "Overview"],
     [`/library/${current.id}/series`, "series", "Shows"],
     [`/library/${current.id}/movies`, "movies", "Movies"],
     ["/activity", "activity", "Activity"],
-    ["/queue", "queue", "Queue", open],
+    ["/queue", "queue", "Queue", queue?.open],
     ["/settings", "settings", "Settings"],
   ];
   return (

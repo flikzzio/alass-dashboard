@@ -281,6 +281,19 @@ fn a_page_can_ask_for_the_first_tasks_of_a_job() {
     assert_eq!(tasks(""), [1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
+/// The number in the menu is about the whole queue, but the list next to it ends after some jobs.
+#[test]
+fn open_tasks_are_counted_in_all_jobs() {
+    let p = Place::new();
+    for id in 1..=8 {
+        p.add("sync", "manual", &[&[id]]);
+    }
+    p.set("UPDATE tasks SET state = 'running' WHERE id = 1");
+    p.set("UPDATE tasks SET state = 'failed' WHERE id = 2");
+    let queue = p.get("/jobs?limit=3");
+    assert_eq!((queue["jobs"].as_array().unwrap().len(), &queue["open"]), (3, &json!(7)));
+}
+
 /// Pages work out the time left while the workers empty the queue. All of them need the same locks.
 #[test]
 fn pages_and_workers_do_not_block_each_other() {

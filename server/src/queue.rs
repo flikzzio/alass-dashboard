@@ -546,21 +546,23 @@ fn with_eta(times: &HashMap<i64, i64>, mut v: Value) -> Value {
     v
 }
 
-/// Unfinished jobs first, then the latest finished ones.
+/// Unfinished jobs first, then the latest finished ones. `open` counts the waiting and running tasks of all jobs.
 pub fn jobs(app: &App, limit: i64) -> Result<Value> {
     let eta = eta::of(app)?;
-    let (jobs, running) = {
+    let (jobs, running, open) = {
         let c = app.db.get();
         let mut q = c.prepare_cached(&format!(
             "{JOB} GROUP BY j.id ORDER BY j.finished IS NOT NULL, j.finished DESC, j.id LIMIT ?"
         ))?;
         let jobs: Vec<Value> = q.query_map([limit], job_row)?.collect::<Result<_, _>>()?;
         let mut q = c.prepare_cached(&format!("{TASK} WHERE t.state = 'running' ORDER BY t.started"))?;
-        (jobs, q.query_map([], task_row)?.collect::<Result<Vec<_>, _>>()?)
+        let open: i64 =
+            c.query_row("SELECT count(*) FROM tasks WHERE state IN ('queued', 'running')", [], |r| r.get(0))?;
+        (jobs, q.query_map([], task_row)?.collect::<Result<Vec<_>, _>>()?, open)
     };
     let jobs: Vec<Value> = jobs.into_iter().map(|j| with_eta(&eta.jobs, j)).collect();
     let running: Vec<Value> = running.into_iter().map(|t| with_eta(&eta.tasks, with_live(app, t))).collect();
-    Ok(json!({ "jobs": jobs, "running": running, "paused": app.queue.paused() }))
+    Ok(json!({ "jobs": jobs, "running": running, "open": open, "paused": app.queue.paused() }))
 }
 
 /// A job with its tasks, or only the first of them. While it isn't finished, what is going on comes first and then what

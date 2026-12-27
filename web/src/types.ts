@@ -159,6 +159,8 @@ export interface Task {
 export interface Queue {
   jobs: Job[];
   running: Task[];
+  /** Waiting and running tasks of all jobs, also of those that aren't in the list. */
+  open: number;
   paused: boolean;
 }
 
