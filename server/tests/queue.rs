@@ -1,0 +1,213 @@
+//! Jobs, batches and what a crash leaves behind, with a real database but without Bazarr or any media.
+
+use alass_dashboard::{
+    app::App,
+    config::{Config, Tools},
+    files::Kept,
+    queue::{self, Added, NewJob, NewTask, Scope},
+    worker,
+};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf, sync::Arc};
+
+struct Place {
+    app: Arc<App>,
+    dir: tempfile::TempDir,
+}
+
+impl Place {
+    /// Two libraries with four subtitles each: 1 to 4 and 5 to 8.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            alass: "alass".into(),
+            transcriber: "transcriber".into(),
+            vad_model: "vad".into(),
+        };
+        let app = App::new(Config {
+            port: 0,
+            config_dir: dir.path().join("config"),
+            web_dir: PathBuf::new(),
+            tools,
+            speech: None,
+            sync_workers: 1,
+            login: None,
+            allowed_hosts: vec![],
+            catch_up: None,
+            backup_days: 60,
+        })
+        .unwrap();
+        for library in 1..=2 {
+            app.db
+                .get()
+                .execute(
+                    "INSERT INTO libraries (id, name, slug, url, api_key, folders, sonarr_url, sonarr_key, radarr_url, radarr_key, added)
+                     VALUES (?1, 'L' || ?1, 'l' || ?1, '', '', '[]', '', '', '', '', 0)",
+                    [library],
+                )
+                .unwrap();
+        }
+        let place = Place { app, dir };
+        for id in 1..=8 {
+            let file = place.file(id);
+            fs::write(&file, format!("old {id}")).unwrap();
+            place
+                .app
+                .db
+                .get()
+                .execute(
+                    "INSERT INTO subtitles (id, library_id, path, video, name, language, flag, listed, status)
+                     VALUES (?1, (?1 + 3) / 4, ?2, 'v' || ?1, 'n', 'en', '', 1, 'still_off')",
+                    rusqlite::params![id, file.to_string_lossy()],
+                )
+                .unwrap();
+        }
+        place
+    }
+
+    fn file(&self, id: i64) -> PathBuf {
+        self.dir.path().join(format!("{id}.en.srt"))
+    }
+
+    fn add(&self, action: &'static str, source: &'static str, subtitles: &[&[i64]]) -> Added {
+        let jobs = subtitles.iter().zip(1..).map(|(ids, library)| {
+            let tasks = ids.iter().map(|id| NewTask {
+                subtitle: Some(*id),
+                action,
+                video: format!("v{id}"),
+                label: String::new(),
+                language: "en".into(),
+                data: json!({}),
+            });
+            (NewJob { library, action, source, label: "", detail: "" }, tasks.collect())
+        });
+        queue::add_jobs(&self.app, jobs.collect()).unwrap()
+    }
+
+    fn states(&self, job: i64) -> Vec<(String, String)> {
+        let job = queue::job(&self.app, job).unwrap().unwrap();
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        job["tasks"].as_array().unwrap().iter().map(|t| (text(&t["action"]), text(&t["state"]))).collect()
+    }
+
+    fn set(&self, sql: &str) {
+        self.app.db.get().execute(sql, []).unwrap();
+    }
+
+    /// As if a replacement had been cut off after Bazarr deleted the file.
+    fn cut_off(&self, id: i64) {
+        let kept = Kept::of(&self.file(id), &self.app.folder("backups")).unwrap();
+        self.app
+            .db
+            .get()
+            .execute(
+                "UPDATE tasks SET data = json_patch(data, ?) WHERE subtitle_id = ?",
+                rusqlite::params![serde_json::to_string(&kept).unwrap(), id],
+            )
+            .unwrap();
+        fs::remove_file(self.file(id)).unwrap();
+    }
+
+    fn kept(&self, id: i64) -> bool {
+        self.app
+            .db
+            .get()
+            .query_row(
+                "SELECT json_extract(data, '$.backup') IS NOT NULL FROM tasks WHERE subtitle_id = ?",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+fn all(states: &[(String, String)], state: &str) -> bool {
+    states.iter().all(|(_, s)| s == state)
+}
+
+#[test]
+fn a_batch_is_cancelled_as_a_whole() {
+    let p = Place::new();
+    let added = p.add("replace", "manual", &[&[1, 2], &[5, 6]]);
+    assert_eq!((added.jobs.len(), added.tasks, added.busy), (2, 4, 0));
+    let other = p.add("sync", "manual", &[&[3]]).jobs[0];
+    assert_eq!(queue::job(&p.app, added.jobs[1]).unwrap().unwrap()["together"], 2);
+    queue::cancel(&p.app, Scope::Batch(added.jobs[1])).unwrap();
+    assert!(added.jobs.iter().all(|j| all(&p.states(*j), "cancelled")));
+    assert!(all(&p.states(other), "queued"), "another job isn't touched");
+    assert_eq!(queue::job(&p.app, added.jobs[0]).unwrap().unwrap()["together"], 0);
+}
+
+#[test]
+fn one_job_of_a_batch_can_be_cancelled_alone() {
+    let p = Place::new();
+    let jobs = p.add("replace", "manual", &[&[1], &[5]]).jobs;
+    queue::cancel(&p.app, Scope::Job(jobs[0])).unwrap();
+    assert!(all(&p.states(jobs[0]), "cancelled") && all(&p.states(jobs[1]), "queued"));
+    let alone = p.add("sync", "manual", &[&[2]]).jobs[0];
+    queue::cancel(&p.app, Scope::Batch(alone)).unwrap();
+    assert!(all(&p.states(alone), "cancelled"), "a single job is its own batch");
+}
+
+#[test]
+fn what_was_replaced_already_is_still_synced() {
+    let p = Place::new();
+    let job = p.add("replace", "manual", &[&[1, 2]]).jobs[0];
+    p.set("UPDATE tasks SET state = 'done' WHERE subtitle_id = 1");
+    queue::add_task(&p.app.db.get(), job, 1, worker::sync_task(1, "v1".into(), "", "en")).unwrap();
+    let state = |i: usize| p.states(job)[i].1.clone();
+    queue::cancel(&p.app, Scope::Job(job)).unwrap();
+    assert_eq!((state(0), state(1), state(2)), ("done".into(), "cancelled".into(), "queued".into()));
+    let task = queue::job(&p.app, job).unwrap().unwrap()["tasks"][2]["id"].as_i64().unwrap();
+    queue::cancel(&p.app, Scope::Task { job, task }).unwrap();
+    assert_eq!(state(2), "cancelled", "unless it is cancelled itself");
+}
+
+#[test]
+fn a_subtitle_is_not_synced_and_replaced_at_once() {
+    let p = Place::new();
+    let first = p.add("sync", "manual", &[&[1, 2]]).jobs[0];
+    p.set("UPDATE tasks SET state = 'running' WHERE subtitle_id = 1");
+    let added = p.add("replace", "manual", &[&[1, 2, 3], &[5]]);
+    assert_eq!((added.jobs.len(), added.tasks, added.busy), (2, 2, 2));
+    let none = p.add("replace", "manual", &[&[1, 2]]);
+    assert_eq!((none.jobs.len(), none.busy), (0, 2), "no empty job is left");
+    assert_eq!(p.add("sync", "manual", &[&[3]]).busy, 1, "nor the other way round");
+    assert_eq!(p.add("sync", "bazarr", &[&[3]]).tasks, 1, "a new download is always synced");
+    // trying again must not get around that
+    p.set("UPDATE tasks SET state = 'failed' WHERE subtitle_id IN (1, 2)");
+    p.add("replace", "manual", &[&[1]]);
+    assert_eq!(queue::retry(&p.app, first).unwrap(), 1);
+}
+
+#[test]
+fn files_missing_after_a_crash_come_back() {
+    let p = Place::new();
+    let job = p.add("replace", "manual", &[&[1, 2, 3]]).jobs[0];
+    (1..=3).for_each(|id| p.cut_off(id));
+    p.set("UPDATE tasks SET state = 'running', tries = 1 WHERE subtitle_id = 1");
+    p.set("UPDATE tasks SET state = 'running', tries = 3 WHERE subtitle_id = 2");
+    queue::recover(&p.app).unwrap();
+    worker::put_back_missing(&p.app).unwrap();
+    for id in 1..=3 {
+        assert_eq!(fs::read_to_string(p.file(id)).unwrap(), format!("old {id}"));
+    }
+    assert_eq!(p.states(job)[1].1, "failed", "given up after three tries");
+    assert_eq!((p.kept(1), p.kept(2)), (true, false), "only what goes on still needs its old file");
+    // a file that somebody deletes afterwards stays deleted
+    fs::remove_file(p.file(2)).unwrap();
+    worker::put_back_missing(&p.app).unwrap();
+    assert!(!p.file(2).exists());
+}
+
+#[test]
+fn cancelling_after_a_crash_brings_the_file_back() {
+    let p = Place::new();
+    let job = p.add("replace", "manual", &[&[1]]).jobs[0];
+    p.cut_off(1);
+    queue::cancel(&p.app, Scope::Job(job)).unwrap();
+    assert_eq!(fs::read_to_string(p.file(1)).unwrap(), "old 1");
+    assert!(!p.kept(1), "another try backs up the file it finds then");
+}

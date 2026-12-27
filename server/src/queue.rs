@@ -1,9 +1,9 @@
 //! Jobs and their tasks. They live in the database, so a restart loses nothing; workers sleep until there is
 //! something to do.
 
-use crate::{app::App, db::now};
+use crate::{app::App, db::now, eta, worker};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -29,11 +29,20 @@ struct State {
     running: HashMap<i64, Arc<Live>>,
 }
 
+/// How far the current pass over the audio is.
+#[derive(Default)]
+struct Progress {
+    share: f64,
+    /// When and at which share the pass was first heard of.
+    from: Option<(Instant, f64)>,
+    sent: Option<Instant>,
+}
+
 /// A task while it runs.
 pub struct Live {
     pub cancel: Arc<AtomicBool>,
     log: Mutex<Vec<String>>,
-    progress: Mutex<(f64, Option<Instant>)>,
+    progress: Mutex<Progress>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,7 +129,20 @@ impl Live {
     }
 
     pub fn progress(&self) -> f64 {
-        self.progress.lock().unwrap().0
+        self.progress.lock().unwrap().share
+    }
+
+    /// The last line of the log.
+    pub fn step(&self) -> Option<String> {
+        self.log.lock().unwrap().last().cloned()
+    }
+
+    /// Seconds until the current pass ends at its speed so far, once that can be told.
+    pub fn pass_left(&self) -> Option<f64> {
+        let p = self.progress.lock().unwrap();
+        let (start, share) = p.from?;
+        let (seconds, done) = (start.elapsed().as_secs_f64(), p.share - share);
+        (seconds >= 5.0 && done >= 0.02).then(|| (1.0 - p.share) * seconds / done)
     }
 }
 
@@ -160,31 +182,71 @@ pub struct NewJob<'a> {
     pub detail: &'a str,
 }
 
+pub struct Added {
+    pub jobs: Vec<i64>,
+    pub tasks: usize,
+    /// Subtitles left out because something is waiting or running for them already.
+    pub busy: usize,
+}
+
 /// Adds a job. A subtitle that already waits for the same thing isn't added twice; None if that leaves nothing.
 pub fn add_job(app: &App, job: NewJob, tasks: Vec<NewTask>) -> Result<Option<i64>> {
-    let id = {
+    Ok(add_jobs(app, vec![(job, tasks)])?.jobs.first().copied())
+}
+
+/// Adds several jobs in one step. They form a batch, which can be cancelled as a whole.
+pub fn add_jobs(app: &App, jobs: Vec<(NewJob, Vec<NewTask>)>) -> Result<Added> {
+    let mut all = Added { jobs: Vec::new(), tasks: 0, busy: 0 };
+    // a fresh download shouldn't wait behind a whole library
+    let priority = (jobs.iter().map(|(_, tasks)| tasks.len()).sum::<usize>() <= 5) as i64;
+    {
         let mut c = app.db.get();
         let tx = c.transaction()?;
-        tx.execute(
-            "INSERT INTO jobs (library_id, action, source, label, detail, created) VALUES (?, ?, ?, ?, ?, ?)",
-            params![job.library, job.action, job.source, job.label, job.detail, now()],
-        )?;
-        let id = tx.last_insert_rowid();
-        // a fresh download shouldn't wait behind a whole library
-        let priority = (tasks.len() <= 5) as i64;
-        let mut added = 0;
-        for t in tasks {
-            added += add_task(&tx, id, priority, t)? as usize;
+        for (job, tasks) in jobs {
+            tx.execute(
+                "INSERT INTO jobs (library_id, action, source, label, detail, created) VALUES (?, ?, ?, ?, ?, ?)",
+                params![job.library, job.action, job.source, job.label, job.detail, now()],
+            )?;
+            let id = tx.last_insert_rowid();
+            let (count, mut added) = (tasks.len(), 0);
+            for t in tasks {
+                // a download from Bazarr is synced in any case, what a user asks for only makes sense once
+                if job.source != "manual" || !in_the_way(&tx, &t)? {
+                    added += add_task(&tx, id, priority, t)? as usize;
+                }
+            }
+            if added > 0 {
+                all.jobs.push(id);
+            } else {
+                tx.execute("DELETE FROM jobs WHERE id = ?", [id])?;
+            }
+            all.tasks += added;
+            all.busy += count - added;
         }
-        if added == 0 {
-            return Ok(None);
+        if let [first, _, ..] = all.jobs[..] {
+            for id in &all.jobs {
+                tx.execute("UPDATE jobs SET batch = ? WHERE id = ?", [first, *id])?;
+            }
         }
         tx.commit()?;
-        id
-    };
-    app.queue.wake();
-    app.emit("job", json!({ "id": id }));
-    Ok(Some(id))
+    }
+    if !all.jobs.is_empty() {
+        app.queue.wake();
+    }
+    for id in &all.jobs {
+        app.emit("job", json!({ "id": id }));
+    }
+    Ok(all)
+}
+
+/// Whether a subtitle has work that this task would get in the way of. The same task still waiting is left to
+/// `add_task`, which moves it to the front.
+fn in_the_way(c: &Connection, t: &NewTask) -> Result<bool> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE state IN ('queued', 'running') AND subtitle_id = ?1
+             AND NOT (state = 'queued' AND action = ?2))",
+    )?
+    .query_row(params![t.subtitle, t.action], |r| r.get(0))?)
 }
 
 /// Returns false when the same is already waiting.
@@ -310,9 +372,12 @@ pub fn note(app: &App, task: &Task, live: &Live, line: String) {
 
 pub fn progress(app: &App, task: &Task, live: &Live, share: f64) {
     let mut p = live.progress.lock().unwrap();
-    p.0 = share;
-    if p.1.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
-        p.1 = Some(Instant::now());
+    if p.from.is_none() || share < p.share {
+        p.from = Some((Instant::now(), share));
+    }
+    p.share = share;
+    if p.sent.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+        p.sent = Some(Instant::now());
         app.emit("progress", json!({ "task": task.id, "progress": share }));
     }
 }
@@ -357,36 +422,77 @@ fn close_job(app: &App, job: i64) -> Result<()> {
     Ok(())
 }
 
-/// Cancels a job, or one task of it.
-pub fn cancel(app: &App, job: i64, task: Option<i64>) -> Result<()> {
-    let running: Vec<i64> = {
-        let c = app.db.get();
-        c.execute(
-            "UPDATE tasks SET state = 'cancelled', finished = ?1, message = 'Cancelled' WHERE job_id = ?2 AND state = 'queued'
-                 AND (?3 IS NULL OR id = ?3)",
-            params![now(), job, task],
-        )?;
-        let mut q =
-            c.prepare("SELECT id FROM tasks WHERE job_id = ?1 AND state = 'running' AND (?2 IS NULL OR id = ?2)")?;
-        q.query_map(params![job, task], |r| r.get(0))?.collect::<Result<_, _>>()?
+/// What to cancel.
+#[derive(Clone, Copy)]
+pub enum Scope {
+    Task {
+        job: i64,
+        task: i64,
+    },
+    Job(i64),
+    /// All jobs that were started together with this one.
+    Batch(i64),
+    /// Everything, because the library is about to go.
+    Library(i64),
+}
+
+/// The sync of a subtitle that a replacement or search has already brought.
+const FOLLOW_UP: &str = "(t.action = 'sync' AND j.action <> 'sync')";
+
+/// Cancels tasks. A subtitle that has already been replaced is still synced, unless that task itself is cancelled.
+pub fn cancel(app: &App, scope: Scope) -> Result<()> {
+    let (which, ids) = match scope {
+        Scope::Task { job, task } => ("j.id = ? AND t.id = ?".to_owned(), vec![job, task]),
+        Scope::Job(job) => (format!("j.id = ? AND NOT {FOLLOW_UP}"), vec![job]),
+        Scope::Batch(job) => {
+            (format!("(j.id = ?1 OR j.batch = (SELECT batch FROM jobs WHERE id = ?1)) AND NOT {FOLLOW_UP}"), vec![job])
+        }
+        Scope::Library(library) => ("j.library_id = ?".to_owned(), vec![library]),
     };
-    for id in running {
-        if let Some(live) = app.queue.live(id) {
+    let tasks: Vec<(i64, i64)> = {
+        let mut c = app.db.get();
+        let tx = c.transaction()?;
+        let tasks: Vec<(i64, i64)> = tx
+            .prepare(&format!(
+                "SELECT t.id, t.job_id FROM tasks t JOIN jobs j ON j.id = t.job_id
+                 WHERE t.state IN ('queued', 'running') AND {which}"
+            ))?
+            .query_map(params_from_iter(&ids), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (task, _) in &tasks {
+            tx.prepare_cached(
+                "UPDATE tasks SET state = 'cancelled', finished = ?, message = 'Cancelled' WHERE id = ? AND state = 'queued'",
+            )?
+            .execute([now(), *task])?;
+        }
+        tx.commit()?;
+        tasks
+    };
+    for (task, _) in &tasks {
+        if let Some(live) = app.queue.live(*task) {
             live.cancel.store(true, Relaxed);
         }
     }
-    close_job(app, job)?;
-    app.emit("job", json!({ "id": job }));
+    // a replacement that a crash had put back into the queue may have left its file missing
+    worker::put_back_missing(app)?;
+    let mut jobs: Vec<i64> = tasks.into_iter().map(|(_, job)| job).collect();
+    jobs.sort();
+    jobs.dedup();
+    for job in jobs {
+        close_job(app, job)?;
+        app.emit("job", json!({ "id": job }));
+    }
     Ok(())
 }
 
-/// Starts the failed and cancelled tasks of a job again.
+/// Starts the failed and cancelled tasks of a job again, except for subtitles that something else is being done to.
 pub fn retry(app: &App, job: i64) -> Result<usize> {
     let n = {
         let c = app.db.get();
         let n = c.execute(
             "UPDATE tasks SET state = 'queued', tries = 0, ready = 0, started = NULL, finished = NULL, message = '', log = ''
-             WHERE job_id = ? AND state IN ('failed', 'cancelled')",
+             WHERE job_id = ? AND state IN ('failed', 'cancelled')
+                 AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.subtitle_id = tasks.subtitle_id AND o.state IN ('queued', 'running'))",
             [job],
         )?;
         if n > 0 {
@@ -403,7 +509,8 @@ pub fn retry(app: &App, job: i64) -> Result<usize> {
 
 const JOB: &str = "SELECT j.*, l.name AS library, count(*) AS total,
         sum(t.state = 'queued') AS queued, sum(t.state = 'running') AS running, sum(t.state = 'done') AS done,
-        sum(t.state = 'failed') AS failed, sum(t.state = 'skipped') AS skipped, sum(t.state = 'cancelled') AS cancelled
+        sum(t.state = 'failed') AS failed, sum(t.state = 'skipped') AS skipped, sum(t.state = 'cancelled') AS cancelled,
+        sum(t.state IN ('queued', 'running') AND NOT (t.action = 'sync' AND j.action <> 'sync')) AS open
     FROM jobs j JOIN libraries l ON l.id = j.library_id JOIN tasks t ON t.job_id = j.id";
 
 fn job_row(r: &Row) -> rusqlite::Result<Value> {
@@ -414,12 +521,19 @@ fn job_row(r: &Row) -> rusqlite::Result<Value> {
         "detail": r.get::<_, String>("detail")?, "created": n("created")?,
         "finished": r.get::<_, Option<i64>>("finished")?, "total": n("total")?, "queued": n("queued")?,
         "running": n("running")?, "done": n("done")?, "failed": n("failed")?, "skipped": n("skipped")?,
-        "cancelled": n("cancelled")?,
+        "cancelled": n("cancelled")?, "open": n("open")?, "batch": r.get::<_, Option<i64>>("batch")?,
     }))
+}
+
+/// Adds the seconds left, where they can be told.
+fn with_eta(times: &HashMap<i64, i64>, mut v: Value) -> Value {
+    v["eta"] = v["id"].as_i64().and_then(|id| times.get(&id)).copied().into();
+    v
 }
 
 /// Unfinished jobs first, then the latest finished ones.
 pub fn jobs(app: &App, limit: i64) -> Result<Value> {
+    let eta = eta::of(app)?;
     let (jobs, running) = {
         let c = app.db.get();
         let mut q = c.prepare_cached(&format!(
@@ -429,18 +543,28 @@ pub fn jobs(app: &App, limit: i64) -> Result<Value> {
         let mut q = c.prepare_cached(&format!("{TASK} WHERE t.state = 'running' ORDER BY t.started"))?;
         (jobs, q.query_map([], task_row)?.collect::<Result<Vec<_>, _>>()?)
     };
-    let running: Vec<Value> = running.into_iter().map(|t| with_live(app, t)).collect();
+    let jobs: Vec<Value> = jobs.into_iter().map(|j| with_eta(&eta.jobs, j)).collect();
+    let running: Vec<Value> = running.into_iter().map(|t| with_eta(&eta.tasks, with_live(app, t))).collect();
     Ok(json!({ "jobs": jobs, "running": running, "paused": app.queue.paused() }))
 }
 
 pub fn job(app: &App, id: i64) -> Result<Option<Value>> {
-    let (job, tasks) = {
+    let eta = eta::of(app)?;
+    let (job, tasks, together) = {
         let c = app.db.get();
         let job = c.query_row(&format!("{JOB} WHERE j.id = ? GROUP BY j.id"), [id], job_row).optional()?;
         let mut q = c.prepare_cached(&format!("{TASK} WHERE t.job_id = ? ORDER BY t.id"))?;
-        (job, q.query_map([id], task_row)?.collect::<Result<Vec<_>, _>>()?)
+        let together: i64 = c.query_row(
+            "SELECT count(*) FROM jobs WHERE batch = (SELECT batch FROM jobs WHERE id = ?) AND finished IS NULL",
+            [id],
+            |r| r.get(0),
+        )?;
+        (job, q.query_map([id], task_row)?.collect::<Result<Vec<_>, _>>()?, together)
     };
-    Ok(job.map(|j| json!({ "job": j, "tasks": tasks.into_iter().map(|t| with_live(app, t)).collect::<Vec<_>>() })))
+    Ok(job.map(|j| {
+        let tasks: Vec<Value> = tasks.into_iter().map(|t| with_eta(&eta.tasks, with_live(app, t))).collect();
+        json!({ "job": with_eta(&eta.jobs, j), "tasks": tasks, "together": together, "paused": app.queue.paused() })
+    }))
 }
 
 const TASK: &str =
@@ -461,7 +585,7 @@ fn task_row(r: &Row) -> rusqlite::Result<Value> {
 fn with_live(app: &App, mut task: Value) -> Value {
     if let Some(live) = task["id"].as_i64().and_then(|id| app.queue.live(id)) {
         task["progress"] = live.progress().into();
-        task["step"] = live.log.lock().unwrap().last().cloned().into();
+        task["step"] = live.step().into();
     }
     task
 }

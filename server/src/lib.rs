@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod config;
 pub mod db;
 pub mod engine;
+pub mod eta;
 pub mod files;
 pub mod import;
 pub mod library;

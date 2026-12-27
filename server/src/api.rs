@@ -6,7 +6,7 @@ use crate::{
     bazarr::Bazarr,
     catalog, import,
     library::{self, Library},
-    queue::{self, NewJob, NewTask},
+    queue::{self, Added, NewJob, NewTask, Scope},
     worker,
 };
 use anyhow::{Context, anyhow};
@@ -83,6 +83,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/libraries/{id}/{kind}/{title}", get(title))
         .route("/libraries/{id}/{kind}/{title}/poster", get(poster))
         .route("/subtitles", get(subtitles))
+        .route("/problems", get(problems).post(fix_problems))
         .route("/subtitles/{id}", get(subtitle))
         .route("/results/{id}/restore", post(restore))
         .route("/jobs", get(jobs).post(add_job))
@@ -302,14 +303,7 @@ async fn save_library(app: Arc<App>, id: Option<i64>, form: library::Form) -> An
 
 async fn delete_library(State(app): Shared, Path(id): Path<i64>) -> Answer {
     work(app, move |app| {
-        let open: Vec<i64> = {
-            let c = app.db.get();
-            let mut q = c.prepare("SELECT id FROM jobs WHERE library_id = ? AND finished IS NULL")?;
-            q.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?
-        };
-        for job in open {
-            queue::cancel(&app, job, None)?;
-        }
+        queue::cancel(&app, Scope::Library(id))?;
         app.db.get().execute("DELETE FROM libraries WHERE id = ?", [id])?;
         app.emit("library", json!({ "id": id }));
         Ok(Json(json!({})))
@@ -434,11 +428,16 @@ async fn subtitles(State(app): Shared, Query(f): Query<Filter>) -> Answer {
         )?;
         values.extend([Sql::from(PAGE), Sql::from(f.offset)]);
         let mut q = c.prepare(&format!(
-            "{} WHERE s.listed = 1 AND {sql} ORDER BY s.synced DESC, s.id LIMIT ? OFFSET ?",
+            "SELECT *, (SELECT message FROM results WHERE subtitle_id = x.id ORDER BY at DESC, id DESC LIMIT 1) AS message
+             FROM ({} WHERE s.listed = 1 AND {sql} ORDER BY s.synced DESC, s.id LIMIT ? OFFSET ?) x",
             catalog::SUBTITLE
         ))?;
-        let rows: Vec<Value> =
-            q.query_map(params_from_iter(&values), catalog::subtitle_row)?.collect::<Result<_, _>>()?;
+        let rows = q.query_map(params_from_iter(&values), |r| {
+            let mut row = catalog::subtitle_row(r)?;
+            row["message"] = r.get::<_, Option<String>>("message")?.into();
+            Ok(row)
+        })?;
+        let rows: Vec<Value> = rows.collect::<Result<_, _>>()?;
         Ok(Json(json!({ "total": total, "rows": rows })))
     })
     .await
@@ -603,11 +602,19 @@ async fn task_log(State(app): Shared, Path(id): Path<i64>) -> Answer {
 #[derive(Deserialize)]
 struct CancelQuery {
     task: Option<i64>,
+    /// Also the jobs that were started together with this one.
+    #[serde(default)]
+    batch: bool,
 }
 
 async fn cancel_job(State(app): Shared, Path(id): Path<i64>, Query(q): Query<CancelQuery>) -> Answer {
     work(app, move |app| {
-        queue::cancel(&app, id, q.task)?;
+        let scope = match q.task {
+            Some(task) => Scope::Task { job: id, task },
+            None if q.batch => Scope::Batch(id),
+            None => Scope::Job(id),
+        };
+        queue::cancel(&app, scope)?;
         Ok(Json(json!({})))
     })
     .await
@@ -631,7 +638,7 @@ async fn set_queue(State(app): Shared, Json(f): Json<QueueForm>) -> Answer {
 }
 
 /// What to work on. Everything left out means all of it.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct JobForm {
     action: String,
     library: i64,
@@ -675,14 +682,14 @@ async fn add_job(State(app): Shared, Json(f): Json<JobForm>) -> Answer {
                 .optional()?,
             _ => None,
         };
-        let (action, tasks) = match f.action.as_str() {
+        let (action, (tasks, unknown)) = match f.action.as_str() {
             "sync" => ("sync", chosen(&app, &f, "sync")?),
             "replace" => ("replace", chosen(&app, &f, "replace")?),
-            "search" => ("search", searches(&app, &l, &f)?),
+            "search" => ("search", (searches(&app, &l, &f)?, 0)),
             _ => return Err(anyhow!("unknown action").into()),
         };
         if tasks.is_empty() {
-            return Err(anyhow!("There is nothing to do: no subtitle matches").into());
+            return Err(nothing_to_do(unknown).into());
         }
         let mut detail: Vec<String> =
             f.season.map(|s| if s == 0 { "Specials".into() } else { format!("Season {s}") }).into_iter().collect();
@@ -699,14 +706,28 @@ async fn add_job(State(app): Shared, Json(f): Json<JobForm>) -> Answer {
             _ => l.name.clone(),
         });
         let job = NewJob { library: l.id, action, source: "manual", label: &label, detail: &detail.join(" · ") };
-        let id = queue::add_job(&app, job, tasks)?;
-        Ok(Json(json!({ "id": id })))
+        let added = queue::add_jobs(&app, vec![(job, tasks)])?;
+        Ok(Json(summary(&added, unknown)))
     })
     .await
 }
 
-/// The listed subtitles a job is about, as its tasks.
-fn chosen(app: &App, f: &JobForm, action: &'static str) -> anyhow::Result<Vec<NewTask>> {
+fn nothing_to_do(unknown: usize) -> anyhow::Error {
+    if unknown > 0 {
+        anyhow!("Bazarr doesn't know the show or movie, so it can't look for another subtitle")
+    } else {
+        anyhow!("There is nothing to do: no subtitle matches")
+    }
+}
+
+/// What was added, and how much was left out for which reason.
+fn summary(added: &Added, unknown: usize) -> Value {
+    json!({ "id": added.jobs.first(), "jobs": added.jobs.len(), "added": added.tasks, "busy": added.busy, "unknown": unknown })
+}
+
+/// The listed subtitles a job is about, as its tasks. The number is of those that can't be replaced, because Bazarr
+/// doesn't know what they belong to.
+fn chosen(app: &App, f: &JobForm, action: &'static str) -> anyhow::Result<(Vec<NewTask>, usize)> {
     let list = |v: Vec<Value>| Value::from(v).to_string();
     let c = app.db.get();
     let mut q = c.prepare(
@@ -762,8 +783,94 @@ fn chosen(app: &App, f: &JobForm, action: &'static str) -> anyhow::Result<Vec<Ne
             })
         },
     )?;
-    let tasks: Vec<NewTask> = rows.collect::<Result<_, _>>()?;
-    Ok(tasks.into_iter().filter(|t| action == "sync" || !t.data["item"].is_null()).collect())
+    let mut tasks: Vec<NewTask> = rows.collect::<Result<_, _>>()?;
+    let all = tasks.len();
+    tasks.retain(|t| action == "sync" || !t.data["item"].is_null());
+    let unknown = all - tasks.len();
+    Ok((tasks, unknown))
+}
+
+// ---- problems ----
+
+const PROBLEMS: [&str; 2] = ["still_off", "failed"];
+
+/// The subtitles that have a problem right now, by library. `status` and `offset` of the filter don't matter.
+fn with_problems(app: &App, mut f: Filter) -> anyhow::Result<Vec<(Library, Vec<i64>)>> {
+    f.status = PROBLEMS.join(",");
+    let (sql, values) = f.sql("s.status");
+    let mut ids: HashMap<i64, Vec<i64>> = HashMap::new();
+    {
+        let c = app.db.get();
+        let mut q =
+            c.prepare(&format!("SELECT s.library_id, s.id FROM subtitles s {JOINS} WHERE s.listed = 1 AND {sql}"))?;
+        let mut rows = q.query(params_from_iter(&values))?;
+        while let Some(r) = rows.next()? {
+            ids.entry(r.get(0)?).or_default().push(r.get(1)?);
+        }
+    }
+    Ok(library::all(&app.db)?.into_iter().filter_map(|l| Some((ids.remove(&l.id)?, l))).map(|(i, l)| (l, i)).collect())
+}
+
+/// How many subtitles syncing again or replacing would be about, for the question before it.
+async fn problems(State(app): Shared, Query(f): Query<Filter>) -> Answer {
+    work(app, move |app| {
+        let mut libraries = Vec::new();
+        for (l, ids) in with_problems(&app, f)? {
+            // the same order as when they are added: what Bazarr doesn't know is left out first
+            let (busy, unknown, both): (i64, i64, i64) = app.db.get().query_row(
+                "SELECT coalesce(sum(busy), 0), coalesce(sum(unknown), 0), coalesce(sum(busy AND unknown), 0) FROM (
+                     SELECT EXISTS (SELECT 1 FROM tasks WHERE subtitle_id = s.id AND state IN ('queued', 'running')) AS busy,
+                         (s.title_id IS NULL OR s.kind IS NULL OR (s.kind = 'series' AND s.episode_id IS NULL)) AS unknown
+                     FROM subtitles s WHERE s.id IN (SELECT value FROM json_each(?)))",
+                [json!(ids).to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            libraries.push(json!({
+                "id": l.id, "name": l.name, "total": ids.len(), "busy": busy, "unknown": unknown, "both": both,
+            }));
+        }
+        Ok(Json(json!(libraries)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct FixForm {
+    action: String,
+    #[serde(flatten)]
+    filter: Filter,
+}
+
+/// Syncs or replaces all subtitles with a problem: one job for each library, which can be cancelled together.
+async fn fix_problems(State(app): Shared, Json(f): Json<FixForm>) -> Answer {
+    work(app, move |app| {
+        let action = match f.action.as_str() {
+            "sync" => "sync",
+            "replace" => "replace",
+            _ => return Err(anyhow!("unknown action").into()),
+        };
+        let (mut parts, mut unknown) = (Vec::new(), 0);
+        for (l, subtitles) in with_problems(&app, f.filter)? {
+            let only = PROBLEMS.map(str::to_owned).to_vec();
+            let form = JobForm { library: l.id, subtitles, only, ..Default::default() };
+            let (tasks, left_out) = chosen(&app, &form, action)?;
+            unknown += left_out;
+            if !tasks.is_empty() {
+                parts.push((l, tasks));
+            }
+        }
+        if parts.is_empty() {
+            return Err(nothing_to_do(unknown).into());
+        }
+        let labels: Vec<String> = parts.iter().map(|(l, _)| format!("problem subtitles in {}", l.name)).collect();
+        let jobs = parts
+            .into_iter()
+            .zip(&labels)
+            .map(|((l, tasks), label)| (NewJob { library: l.id, action, source: "manual", label, detail: "" }, tasks));
+        let added = queue::add_jobs(&app, jobs.collect())?;
+        Ok(Json(summary(&added, unknown)))
+    })
+    .await
 }
 
 fn searches(app: &App, l: &Library, f: &JobForm) -> anyhow::Result<Vec<NewTask>> {

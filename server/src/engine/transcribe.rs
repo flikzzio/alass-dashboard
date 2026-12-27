@@ -18,6 +18,9 @@ use std::{
 /// Less audio than this share of the video means the file is damaged or still being written.
 const MIN_AUDIO: f64 = 0.9;
 
+/// Logged when the transcription begins. The time left is told from it.
+pub const STARTED: &str = "Transcribing the speech";
+
 #[derive(Debug, PartialEq)]
 pub struct Head {
     pub language: String,
@@ -26,7 +29,7 @@ pub struct Head {
 /// Runs the transcriber on a video and returns the cache file's contents.
 pub fn transcribe(ctx: &Ctx, video: &Path, media: &Media, speech: &SpeechModel) -> Result<String> {
     let model = models::ensure(ctx, speech)?;
-    ctx.note("Transcribing the speech");
+    ctx.note(STARTED);
     let mut decode = media::decode_audio(ctx, video, media, 16_000, None)?;
     decode.args(["-f", "s16le", "-"]);
     let mut decoder = Running::start(ctx, decode, media::DECODE_LIMIT)?;

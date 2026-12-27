@@ -11,7 +11,8 @@ use std::{
 pub struct Db(Mutex<Connection>);
 
 /// Each entry brings the database from one version to the next. Never edit one that has been released.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 
 CREATE TABLE libraries (
@@ -106,7 +107,13 @@ CREATE INDEX tasks_by_job ON tasks (job_id);
 CREATE INDEX tasks_open ON tasks (lane, state) WHERE state IN ('queued', 'running');
 
 CREATE TABLE cached_videos (key TEXT PRIMARY KEY, path TEXT NOT NULL) WITHOUT ROWID;
-"];
+",
+    "
+ALTER TABLE jobs ADD COLUMN batch INTEGER;                          -- the first of the jobs that were started together
+CREATE INDEX tasks_ended ON tasks (action, id) WHERE state IN ('done', 'skipped');  -- how long tasks usually take
+CREATE INDEX cached_videos_by_path ON cached_videos (path);
+",
+];
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
