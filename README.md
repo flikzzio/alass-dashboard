@@ -193,7 +193,8 @@ The audio is transcribed once per video, with the time of every word. Later sync
 
 <br>
 
-1. The audio track in the original language is transcribed.
+1. The default audio track is transcribed. If none or several are marked as default, it is the one with the most
+   channels.
 2. A subtitle in the spoken language is matched line by line with these words. It is accepted when at least 20 lines and a
    quarter of them all match. This corrects a wrong start, cuts of 0.4 s or more, and another frame rate. It is also tried
    when the file's name doesn't tell the language, as in `Film.srt`.

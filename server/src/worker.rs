@@ -786,8 +786,9 @@ pub fn clean_up(app: &App) -> Result<()> {
         }
     }
     let c = app.db.get();
+    let kinds = ["words", "speech", "default.words", "default.speech", "track.srt"];
     for key in gone {
-        if !["words", "speech", "track.srt"].iter().any(|k| app.folder("cache").join(format!("{key}.{k}")).exists()) {
+        if !kinds.iter().any(|k| app.folder("cache").join(format!("{key}.{k}")).exists()) {
             c.execute("DELETE FROM cached_videos WHERE key = ?", [key])?;
         }
     }

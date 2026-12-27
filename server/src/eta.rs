@@ -223,7 +223,7 @@ pub fn of(app: &App) -> Result<Times> {
         return Ok(Times::default());
     }
     let folder = app.folder("cache");
-    let transcript = |key: &str| folder.join(format!("{key}.words")).exists();
+    let transcript = |key: &str| ["words", "default.words"].iter().any(|k| folder.join(format!("{key}.{k}")).exists());
     let known = looked_up.get_or_insert_default();
     let (mut cached, mut seen, mut lookups) = (HashSet::new(), HashSet::new(), 0);
     for (task, keys) in rows.iter().filter(|(t, _)| t.listens) {

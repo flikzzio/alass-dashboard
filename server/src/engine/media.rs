@@ -11,6 +11,8 @@ pub const DECODE_LIMIT: Duration = Duration::from_secs(4 * 3600);
 #[derive(Debug, Default)]
 pub struct Media {
     pub audio: Option<u32>,
+    /// That track is marked as the default, although another one has more channels.
+    pub by_mark: bool,
     /// ISO 639-1 code from the audio track's tag.
     pub language: Option<String>,
     /// Seconds the audio starts after the picture. Players honour this delay, decoded audio loses it.
@@ -47,6 +49,8 @@ struct Stream {
 #[derive(Deserialize, Default)]
 struct Disposition {
     #[serde(default)]
+    default: u8,
+    #[serde(default)]
     forced: u8,
 }
 
@@ -59,7 +63,7 @@ struct Tags {
 pub fn probe(ctx: &Ctx, video: &Path) -> Result<Media> {
     let mut cmd = Command::new(&ctx.tools.ffprobe);
     cmd.args(["-v", "error", "-of", "json", "-show_entries"])
-        .arg("stream=index,codec_type,codec_name,channels,start_time:stream_disposition=forced:stream_tags=language,title:format=duration")
+        .arg("stream=index,codec_type,codec_name,channels,start_time:stream_disposition=default,forced:stream_tags=language,title:format=duration")
         .arg(video);
     let out = output(ctx, cmd, PROBE_LIMIT)?;
     Ok(read_probe(serde_json::from_str(&out).context("ffprobe gave an unexpected answer")?))
@@ -69,8 +73,11 @@ fn read_probe(p: Probe) -> Media {
     let is = |s: &Stream, kind: &str| s.codec_type.as_deref() == Some(kind);
     let start = |s: Option<&Stream>| s.and_then(|s| s.start_time.as_ref()?.parse::<f64>().ok()).unwrap_or(0.0);
     let video = p.streams.iter().find(|s| is(s, "video"));
-    // the track ffmpeg and players pick by default: the most channels, the first one on a tie
-    let audio = p.streams.iter().filter(|s| is(s, "audio")).reduce(|a, b| if b.channels > a.channels { b } else { a });
+    // the track ffmpeg and players pick: one that is marked as the default, then the one with the most channels, and
+    // the first one on a tie. From the back, as max_by_key returns the last.
+    let tracks = || p.streams.iter().rev().filter(|s| is(s, "audio"));
+    let audio = tracks().max_by_key(|s| (s.disposition.default, s.channels));
+    let widest = tracks().max_by_key(|s| s.channels);
     let delay = start(audio) - start(video);
     let text = ["subrip", "ass", "ssa", "mov_text", "webvtt", "text"];
     let english = p.streams.iter().find(|s| {
@@ -82,6 +89,7 @@ fn read_probe(p: Probe) -> Media {
     });
     Media {
         audio: audio.map(|a| a.index),
+        by_mark: audio.map(|a| a.index) != widest.map(|w| w.index),
         language: audio.and_then(|a| short_code(a.tags.language.as_deref()?)).map(str::to_owned),
         delay: if audio.is_none() || delay.abs() < 0.005 { 0.0 } else { (delay * 1000.0).round() / 1000.0 },
         duration: p.format.and_then(|f| f.duration?.parse().ok()),
@@ -216,6 +224,25 @@ mod tests {
         );
         assert_eq!((m.audio, m.delay, m.duration), (Some(2), 0.834, Some(5400.5)));
         assert_eq!(m.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn prefers_the_default_audio_track() {
+        let choice = |tracks: &[(u32, u8)]| {
+            let track = |(i, (channels, default)): (usize, &(u32, u8))| {
+                let disposition = format!(r#"{{"default":{default},"forced":0}}"#);
+                format!(r#"{{"index":{i},"codec_type":"audio","channels":{channels},"disposition":{disposition}}}"#)
+            };
+            let tracks: Vec<String> = tracks.iter().enumerate().map(track).collect();
+            let m = read(&format!(r#"{{"streams":[{}]}}"#, tracks.join(",")));
+            (m.audio.unwrap(), m.by_mark)
+        };
+        assert_eq!(choice(&[(2, 1), (6, 0)]), (0, true), "the original next to a dub in surround sound");
+        assert_eq!(choice(&[(6, 0), (2, 1), (2, 1)]), (1, true));
+        assert_eq!(choice(&[(2, 0), (6, 1)]), (1, false));
+        // some programs mark every track, others none
+        assert_eq!(choice(&[(2, 1), (6, 1), (6, 1)]), (1, false));
+        assert_eq!(choice(&[(2, 0), (6, 0), (6, 0)]), (1, false));
     }
 
     #[test]

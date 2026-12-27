@@ -163,7 +163,8 @@ fn base_language(code: &str) -> &str {
     }
 }
 
-/// Files kept per video: `<key>.words`, `<key>.speech` and `<key>.track.srt`.
+/// Files kept per video: `<key>.words`, `<key>.speech` and `<key>.track.srt`. The first two are about the audio track
+/// with the most channels. They are called `<key>.default.words` and `<key>.default.speech` when another one is used.
 struct Cache {
     folder: PathBuf,
     key: String,
@@ -249,15 +250,20 @@ impl Job<'_> {
         Ok(found.map(|m| self.transcript_report(m, label, off)))
     }
 
+    /// The cache file for something made from the audio.
+    fn of_audio(&self, kind: &str) -> String {
+        if self.media.by_mark { format!("default.{kind}") } else { kind.to_owned() }
+    }
+
     fn transcript(&self) -> Result<Option<(String, Vec<Word>)>> {
-        let cached =
-            self.cache.read("words").and_then(|b| String::from_utf8(b).ok()).filter(|t| t.starts_with("#lang="));
+        let file = self.of_audio("words");
+        let cached = self.cache.read(&file).and_then(|b| String::from_utf8(b).ok()).filter(|t| t.starts_with("#lang="));
         let text = match (cached, self.ctx.speech) {
             (Some(text), _) => text,
             (None, None) => return Ok(None),
             (None, Some(model)) => match transcribe::transcribe(self.ctx, self.video, &self.media, model) {
                 Ok(text) => {
-                    self.cache.write("words", text.as_bytes());
+                    self.cache.write(&file, text.as_bytes());
                     text
                 }
                 Err(e) if e.is::<Cancelled>() => return Err(e),
@@ -446,7 +452,8 @@ impl Job<'_> {
     }
 
     fn speech(&self) -> Result<Speech> {
-        if let Some(s) = self.cache.read("speech").and_then(|b| Speech::from_bytes(&b)) {
+        let file = self.of_audio("speech");
+        if let Some(s) = self.cache.read(&file).and_then(|b| Speech::from_bytes(&b)) {
             return Ok(s);
         }
         self.ctx.note("Finding where speech is heard");
@@ -456,7 +463,7 @@ impl Job<'_> {
         if !speech.has_speech() {
             return Err(Skip("no speech was found in the audio").into());
         }
-        self.cache.write("speech", &speech.to_bytes());
+        self.cache.write(&file, &speech.to_bytes());
         Ok(speech)
     }
 
@@ -652,6 +659,7 @@ fn moves(before: &[Cue], after: &[Cue]) -> Vec<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Tools;
 
     #[test]
     fn reads_language_and_flags_from_the_name() {
@@ -670,6 +678,46 @@ mod tests {
     fn cache_key_matches_existing_caches() {
         // printf 'Film.mkv 123\n' | md5sum
         assert_eq!(video_key(Path::new("/movies/Film.mkv"), 123), "258d99d8f61c3f44ab75c3801fb0494b");
+    }
+
+    /// A transcript of one audio track, or its speech without the delay, must not be used for another one.
+    #[test]
+    fn audio_tracks_do_not_share_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("Film.mkv");
+        fs::write(&video, "a video").unwrap();
+        fs::File::options().write(true).open(&video).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        let none = || PathBuf::from("no-such-tool");
+        let tools = Tools { ffmpeg: none(), ffprobe: none(), alass: none(), transcriber: none(), vad_model: none() };
+        let ctx = Ctx {
+            tools: &tools,
+            speech: None,
+            models: dir.path(),
+            cache: dir.path(),
+            tmp: dir.path(),
+            cancel: Default::default(),
+            note: &|_| {},
+            progress: &|_| {},
+        };
+        let job = |by_mark| Job {
+            ctx: &ctx,
+            video: &video,
+            subtitle: &video,
+            cues: &[],
+            name: Name::of(&video, &video),
+            media: Media { audio: Some(1), by_mark, ..Default::default() },
+            cache: Cache::of(&ctx, &video).unwrap(),
+        };
+        for (used, other) in [(false, true), (true, false)] {
+            let (used, other) = (job(used), job(other));
+            used.cache.write(&used.of_audio("words"), b"#lang=en\n1.00\t1.50\tHello\n");
+            used.cache.write(&used.of_audio("speech"), &Speech::new([true].into_iter()).to_bytes());
+            assert!(used.transcript().unwrap().is_some() && used.speech().is_ok());
+            assert!(other.transcript().unwrap().is_none() && other.speech().is_err());
+            for kind in ["words", "speech"] {
+                fs::remove_file(used.cache.path(&used.of_audio(kind))).unwrap();
+            }
+        }
     }
 
     #[test]
