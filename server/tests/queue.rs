@@ -355,3 +355,26 @@ fn catching_up_brings_nothing_back() {
     downloaded(31 * 86400);
     assert_eq!(jobs(), 0, "too old to know what was done about it");
 }
+
+/// The 90 minutes for a video that is still being written begin when that is noticed, not when the task was added.
+#[test]
+fn waiting_in_the_queue_is_not_waiting_for_the_video() {
+    let p = Place::new();
+    let video = p.dir.path().join("film.mkv");
+    fs::write(&video, "just written").unwrap();
+    p.app.db.get().execute("UPDATE subtitles SET video = ?", [video.to_string_lossy()]).unwrap();
+    p.add("sync", "bazarr", &[&[1]]);
+    p.set("UPDATE tasks SET created = created - 7200");
+    let is = |state: &str, message: &str| {
+        let task = &queue::job(&p.app, 1).unwrap().unwrap()["tasks"][0];
+        task["state"] == state && task["message"].as_str().unwrap().contains(message)
+    };
+    worker::start(&p.app);
+    wait("the first look at the video", || is("queued", "still being written") || is("skipped", ""));
+    assert!(is("queued", "still being written"), "two hours in the queue don't count");
+
+    p.set("UPDATE tasks SET data = json_set(data, '$.changing', data ->> '$.changing' - 7200), ready = 0");
+    p.app.queue.wake();
+    wait("the last look at the video", || is("skipped", "after 90 minutes"));
+    p.app.queue.stop(Duration::from_secs(5));
+}

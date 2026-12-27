@@ -117,8 +117,16 @@ fn sync_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
     if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("srt")) {
         return skip(app, task, stamp, "Only .srt subtitles can be synced");
     }
-    if let Some(at) = still_changing(&video)? {
-        return Ok(if db::now() - task.created > PATIENCE {
+    // the time in the queue doesn't count, so the task remembers since when its video has been changing
+    let known = task.data["changing"].as_i64();
+    let changing = still_changing(&video)?.map(|at| (at, known.unwrap_or_else(db::now)));
+    let since = changing.map(|(_, since)| since);
+    if since != known {
+        let c = app.db.get();
+        c.execute("UPDATE tasks SET data = json_set(data, '$.changing', ?) WHERE id = ?", [since, Some(task.id)])?;
+    }
+    if let Some((at, since)) = changing {
+        return Ok(if db::now() - since > PATIENCE {
             Outcome::End(End::Skipped, "The video was still being written after 90 minutes".into())
         } else {
             Outcome::Later(at, "Waiting: the video is still being written".into())

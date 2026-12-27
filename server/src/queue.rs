@@ -56,7 +56,6 @@ pub struct Task {
     pub label: String,
     pub language: String,
     pub data: Value,
-    pub created: i64,
     pub started: i64,
 }
 
@@ -328,7 +327,7 @@ fn claim(app: &App, lane: &str) -> Result<Option<Task>> {
     // two subtitles of one video share its transcript, so the second waits for the first
     let task = c
         .prepare_cached(
-            "SELECT t.id, t.job_id, j.library_id, t.subtitle_id, t.action, t.video, t.label, t.language, t.data, t.created
+            "SELECT t.id, t.job_id, j.library_id, t.subtitle_id, t.action, t.video, t.label, t.language, t.data
              FROM tasks t JOIN jobs j ON j.id = t.job_id
              WHERE t.state = 'queued' AND t.lane = ?1 AND t.ready <= ?2
                  AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.state = 'running' AND r.lane = ?1 AND r.video = t.video)
@@ -345,7 +344,6 @@ fn claim(app: &App, lane: &str) -> Result<Option<Task>> {
                 label: r.get(6)?,
                 language: r.get(7)?,
                 data: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
-                created: r.get(9)?,
                 started: now,
             })
         })
@@ -503,7 +501,8 @@ pub fn retry(app: &App, job: i64) -> Result<usize> {
     let n = {
         let c = app.db.get();
         let n = c.execute(
-            "UPDATE tasks SET state = 'queued', tries = 0, ready = 0, started = NULL, finished = NULL, message = '', log = ''
+            "UPDATE tasks SET state = 'queued', tries = 0, ready = 0, started = NULL, finished = NULL, message = '', log = '',
+                 data = json_remove(data, '$.changing')
              WHERE job_id = ? AND state IN ('failed', 'cancelled')
                  AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.subtitle_id = tasks.subtitle_id AND o.state IN ('queued', 'running'))",
             [job],
