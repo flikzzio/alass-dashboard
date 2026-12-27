@@ -9,7 +9,7 @@ One small container with a web dashboard.
 
 [![Release](https://img.shields.io/github/v/release/flikzzio/alass-dashboard?style=flat-square&labelColor=1d2326&color=ffd24a)](https://github.com/flikzzio/alass-dashboard/releases)
 [![Tests](https://img.shields.io/github/actions/workflow/status/flikzzio/alass-dashboard/build.yml?branch=main&label=tests&style=flat-square&labelColor=1d2326)](https://github.com/flikzzio/alass-dashboard/actions/workflows/build.yml)
-[![Image size](https://img.shields.io/badge/image-25_MB-ffd24a?style=flat-square&labelColor=1d2326&logo=docker&logoColor=white)](https://github.com/flikzzio/alass-dashboard/pkgs/container/alass-dashboard)
+[![Image size](https://img.shields.io/badge/image-16_MB-ffd24a?style=flat-square&labelColor=1d2326&logo=docker&logoColor=white)](https://github.com/flikzzio/alass-dashboard/pkgs/container/alass-dashboard)
 [![License](https://img.shields.io/github/license/flikzzio/alass-dashboard?style=flat-square&labelColor=1d2326&color=ffd24a)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-1d2326?style=flat-square&logo=rust&logoColor=ffd24a)
 ![React and TypeScript](https://img.shields.io/badge/React_%2B_TypeScript-1d2326?style=flat-square&logo=react&logoColor=ffd24a)
@@ -36,18 +36,18 @@ One small container with a web dashboard.
 
 | Measured | amd64 | arm64 |
 | --- | ---: | ---: |
-| Download | 25.3 MB | 21.2 MB |
-| Image on disk | 59.1 MB | 44.3 MB |
-| Memory when idle | 6.7 MB | 5.8 MB |
-| Memory of the transcriber, only while it runs | 349 MB | 346 MB |
+| Download | 16.3 MB | 14.5 MB |
+| Image on disk | 36.2 MB | 29.5 MB |
+| Memory when idle | 5.4 MB | 4.8 MB |
+| Memory of the transcriber, only while it runs | 283 MB | 282 MB |
 
 - **One container.** No database server, no sidecars. The backend is Rust, the interface React and TypeScript.
 - **One process when idle.** ffmpeg, alass and the transcriber start for a job and end with it, which frees their memory.
 - **Transcribes locally.** Speech is transcribed on your own processor. The model (82 MB for `base`) is downloaded once,
   when it is first needed.
 
-<sub>Measured in the tests of this image. The transcriber's peak is for the `base` model with four threads. Larger models
-need more.</sub>
+<sub>Measured in the tests of this image. The transcriber's peak is for the `base` model with three threads, as set by
+default. Larger models need more.</sub>
 
 ## Features
 
@@ -150,6 +150,10 @@ wget -O /boot/config/plugins/dockerMan/templates-user/my-alass-dashboard.xml htt
 | PUID, PGID | `99` and `100`, as usual on Unraid |
 
 Then go on with step 2 of the [quick start](#quick-start).
+
+> [!NOTE]
+> Leave **Use Tailscale** off. Unraid would install Tailscale with the image's package manager, and this image has none. With
+> the Tailscale plugin on the server itself, the dashboard is reachable at the server's Tailscale IP address.
 
 ## Configuration
 

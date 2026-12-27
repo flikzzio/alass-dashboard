@@ -18,4 +18,4 @@ services:
     tmpfs: /tmp
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
-    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]    # to hand /config over to PUID and PGID, then it runs as they
+    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]    # to hand /config over to PUID and PGID before it runs as them
