@@ -1,10 +1,12 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
-ARG ALPINE=3.25
-ARG RUST=1.100
+# ---- the images that everything is built with, pinned to what has been tested ----
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS alpine
+FROM rust:1.100-alpine3.25@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS rust
+FROM --platform=$BUILDPLATFORM node:26-alpine3.25@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS node
 
 # ---- the web interface, a static bundle ----
-FROM --platform=$BUILDPLATFORM node:26-alpine${ALPINE} AS web
+FROM node AS web
 WORKDIR /src
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -16,7 +18,7 @@ RUN npm run build && mkdir -p /out/licenses && mv dist/licenses.md /out/licenses
 # ---- ffmpeg and ffprobe with nothing but audio decoding and text subtitles ----
 # H.264 is the exception: without its decoder ffprobe gets the start times of such files wrong. The raw video formats
 # are there to recognize the streams in MPEG files.
-FROM alpine:${ALPINE} AS ffmpeg
+FROM alpine AS ffmpeg
 ARG FFMPEG=9.0.3
 RUN apk add --no-cache build-base nasm zlib-dev
 ADD --checksum=sha256:ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da \
@@ -37,7 +39,7 @@ RUN tar -xJf ffmpeg.tar.xz --strip-components=1 \
  && mkdir /out/licenses && cp COPYING.LGPLv2.1 /out/licenses/ffmpeg.txt
 
 # ---- alass ----
-FROM rust:${RUST}-alpine${ALPINE} AS alass
+FROM rust AS alass
 RUN apk add --no-cache musl-dev
 RUN cargo install alass-cli --version 2.0.0 --locked --root /out --config profile.release.strip=true \
       --config profile.release.lto=true --config profile.release.codegen-units=1 \
@@ -48,7 +50,7 @@ ADD --chmod=644 --checksum=sha256:8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1d
     https://raw.githubusercontent.com/kaegi/alass/c438ff6344b24319e6804ed42cceb606d63961ea/LICENSE /out/licenses/alass.txt
 
 # ---- the transcriber: whisper.cpp, with code for many kinds of processors, the best of which is picked at run time ----
-FROM alpine:${ALPINE} AS transcriber
+FROM alpine AS transcriber
 RUN apk add --no-cache build-base cmake git linux-headers samurai
 RUN git init -q /whisper && cd /whisper \
  && git fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp 96ec4d9823e9d0211944172da35f9f29134af990 \
@@ -71,7 +73,7 @@ ADD --chmod=644 --checksum=sha256:2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf
     /out/licenses/silero-vad.txt
 
 # ---- the server ----
-FROM rust:${RUST}-alpine${ALPINE} AS server
+FROM rust AS server
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./
@@ -93,7 +95,7 @@ COPY --from=ffmpeg /src/ffmpeg.tar.xz /ffmpeg-9.0.3.tar.xz
 
 # ---- what is needed of Alpine Linux: a shell and three libraries, but no package manager ----
 # The links to busybox are made by hand, as its own script doesn't run while another platform is emulated.
-FROM alpine:${ALPINE} AS root
+FROM alpine AS root
 WORKDIR /out
 RUN mkdir -p etc root sbin tmp usr/bin usr/sbin && chmod 700 root && chmod 1777 tmp && cp -r /etc/apk etc/ \
  && apk add --no-cache --no-scripts --initdb -p /out \
