@@ -577,5 +577,7 @@ mod tests {
         assert_eq!(got[0], ("/tv".into(), Some(format!("{root}/TV/1080p"))));
         assert_eq!(got[1], ("/movies".into(), Some(format!("{root}/Movies"))));
         assert_eq!(got[2], ("/anime".into(), None));
+        let without_media = suggest_folders(&paths, &dir.path().join("missing"));
+        assert!(without_media.iter().all(|(_, here)| here.is_none()), "{without_media:?}");
     }
 }

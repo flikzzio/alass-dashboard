@@ -18,12 +18,12 @@ RUN npm run build && mkdir -p /out/licenses && mv dist/licenses.md /out/licenses
 # are there to recognize the streams in MPEG files.
 FROM alpine:${ALPINE} AS ffmpeg
 ARG FFMPEG=9.0.3
-RUN apk add --no-cache build-base nasm zlib-dev zlib-static
+RUN apk add --no-cache build-base nasm zlib-dev
 ADD --checksum=sha256:ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da \
     https://ffmpeg.org/releases/ffmpeg-${FFMPEG}.tar.xz /src/ffmpeg.tar.xz
 WORKDIR /src
 RUN tar -xJf ffmpeg.tar.xz --strip-components=1 \
- && ./configure --prefix=/out --extra-ldflags=-static --enable-zlib \
+ && ./configure --prefix=/out --enable-shared --disable-static --enable-zlib \
       --disable-everything --disable-autodetect --disable-doc --disable-debug --disable-network --disable-ffplay \
       --disable-avdevice --disable-swscale \
       --enable-protocol=file,pipe \
@@ -33,27 +33,28 @@ RUN tar -xJf ffmpeg.tar.xz --strip-components=1 \
       --enable-encoder=pcm_s16le,srt,subrip \
       --enable-muxer=pcm_s16le,srt \
       --enable-filter=aresample \
- && make -j"$(nproc)" && make install \
+ && make -j"$(nproc)" && make install && rm -r /out/lib/*.so /out/lib/pkgconfig \
  && mkdir /out/licenses && cp COPYING.LGPLv2.1 /out/licenses/ffmpeg.txt
 
 # ---- alass ----
 FROM rust:${RUST}-alpine${ALPINE} AS alass
 RUN apk add --no-cache musl-dev
 RUN cargo install alass-cli --version 2.0.0 --locked --root /out --config profile.release.strip=true \
+      --config profile.release.lto=true --config profile.release.codegen-units=1 \
  && mkdir /out/licenses
 COPY licenses.sh /
 RUN /licenses.sh "$(echo "$CARGO_HOME"/registry/src/*/alass-cli-2.0.0/Cargo.toml)" > /out/licenses/alass-crates.txt
 ADD --chmod=644 --checksum=sha256:8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903 \
     https://raw.githubusercontent.com/kaegi/alass/c438ff6344b24319e6804ed42cceb606d63961ea/LICENSE /out/licenses/alass.txt
 
-# ---- the transcriber: whisper.cpp, with code paths for every kind of processor picked at run time ----
+# ---- the transcriber: whisper.cpp, with code for many kinds of processors, the best of which is picked at run time ----
 FROM alpine:${ALPINE} AS transcriber
 RUN apk add --no-cache build-base cmake git linux-headers samurai
 RUN git init -q /whisper && cd /whisper \
  && git fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp 96ec4d9823e9d0211944172da35f9f29134af990 \
  && git checkout -q FETCH_HEAD
 COPY transcriber/ /src/
-RUN git -C /whisper apply /src/encoder.patch \
+RUN git -C /whisper apply /src/encoder.patch /src/variants.patch \
  && cmake -S /src -B /build -G Ninja -DWHISPER_SOURCE=/whisper -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
       -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/build/bin -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=/build/bin \
@@ -90,9 +91,20 @@ FROM scratch AS source
 COPY --from=alass-source /alass-cli-2.0.0-source.tar.gz /
 COPY --from=ffmpeg /src/ffmpeg.tar.xz /ffmpeg-9.0.3.tar.xz
 
+# ---- what is needed of Alpine Linux: a shell and three libraries, but no package manager ----
+# The links to busybox are made by hand, as its own script doesn't run while another platform is emulated.
+FROM alpine:${ALPINE} AS root
+WORKDIR /out
+RUN mkdir -p etc root sbin tmp usr/bin usr/sbin && chmod 700 root && chmod 1777 tmp && cp -r /etc/apk etc/ \
+ && apk add --no-cache --no-scripts --initdb -p /out \
+      alpine-baselayout-data alpine-release busybox busybox-binsh libstdc++ zlib \
+ && xargs -n 1 ln -sf /bin/busybox < etc/busybox-paths.d/busybox \
+ && rm -r etc/apk usr/share/apk var/log/apk.log
+
 # ---- everything together ----
-FROM alpine:${ALPINE}
-RUN apk add --no-cache libstdc++
+FROM scratch
+COPY --from=root /out/ /
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 COPY LICENSE THIRD-PARTY.md /usr/share/licenses/alass-dashboard/
 COPY --from=web /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=ffmpeg /out/licenses/ /usr/share/licenses/alass-dashboard/
@@ -100,6 +112,7 @@ COPY --from=alass /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=transcriber /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=server /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=ffmpeg /out/bin/ffmpeg /out/bin/ffprobe /usr/local/bin/
+COPY --from=ffmpeg /out/lib/ /usr/local/lib/
 COPY --from=alass /out/bin/alass-cli /usr/local/bin/alass
 COPY --from=transcriber /out/models/ /app/models/
 COPY --from=transcriber /out/bin/ /app/transcriber/
