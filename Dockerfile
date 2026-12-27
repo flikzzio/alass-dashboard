@@ -18,13 +18,14 @@ RUN npm run build && mkdir -p /out/licenses && mv dist/licenses.md /out/licenses
 # ---- ffmpeg and ffprobe with nothing but audio decoding and text subtitles ----
 # H.264 is the exception: without its decoder ffprobe gets the start times of such files wrong. The raw video formats
 # are there to recognize the streams in MPEG files.
-FROM alpine AS ffmpeg
-ARG FFMPEG=9.0.3
-RUN apk add --no-cache build-base nasm zlib-dev
+FROM scratch AS ffmpeg-source
 ADD --checksum=sha256:ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da \
-    https://ffmpeg.org/releases/ffmpeg-${FFMPEG}.tar.xz /src/ffmpeg.tar.xz
+    https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz /
+FROM alpine AS ffmpeg
+RUN apk add --no-cache build-base nasm zlib-dev
 WORKDIR /src
-RUN tar -xJf ffmpeg.tar.xz --strip-components=1 \
+COPY --from=ffmpeg-source / ./
+RUN tar -xJf ffmpeg-9.0.3.tar.xz --strip-components=1 \
  && ./configure --prefix=/out --enable-shared --disable-static --enable-zlib \
       --disable-everything --disable-autodetect --disable-doc --disable-debug --disable-network --disable-ffplay \
       --disable-avdevice --disable-swscale \
@@ -36,7 +37,7 @@ RUN tar -xJf ffmpeg.tar.xz --strip-components=1 \
       --enable-muxer=pcm_s16le,srt \
       --enable-filter=aresample \
  && make -j"$(nproc)" && make install && rm -r /out/lib/*.so /out/lib/pkgconfig \
- && mkdir /out/licenses && cp COPYING.LGPLv2.1 /out/licenses/ffmpeg.txt
+ && mkdir /out/licenses && cp COPYING.LGPLv2.1 /out/licenses/ffmpeg.txt && rm -r /src/*
 
 # ---- alass ----
 FROM rust AS alass
@@ -64,7 +65,7 @@ RUN git -C /whisper apply /src/encoder.patch /src/variants.patch \
  && cmake --build /build \
  && mkdir -p /out/bin /out/licenses /out/models \
  && cp -P /build/bin/transcriber /build/bin/*.so* /out/bin/ && strip /out/bin/transcriber /out/bin/*.so* \
- && cp /whisper/LICENSE /out/licenses/whisper.cpp.txt
+ && cp /whisper/LICENSE /out/licenses/whisper.cpp.txt && rm -r /build
 ADD --chmod=644 --checksum=sha256:2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987 \
     https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin \
     /out/models/silero-vad.bin
@@ -73,25 +74,34 @@ ADD --chmod=644 --checksum=sha256:2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf
     /out/licenses/silero-vad.txt
 
 # ---- the server ----
+# The dependencies alone first, so that they stay cached until one of them changes. For them, the version is always 0.
+FROM alpine AS manifest
+WORKDIR /src
+COPY server/Cargo.toml server/Cargo.lock ./
+RUN sed -i 's/^version = ".*"$/version = "0.0.0"/' Cargo.toml \
+ && sed -i '/^name = "alass-dashboard"$/{n;s/".*"/"0.0.0"/;}' Cargo.lock
 FROM rust AS server
 RUN apk add --no-cache musl-dev
 WORKDIR /src
-COPY server/Cargo.toml server/Cargo.lock ./
+COPY --from=manifest /src/ ./
 COPY server/.cargo/ .cargo/
-# the dependencies alone first, so that they stay cached until the lock file changes
 RUN mkdir src tests && echo 'fn main() {}' > src/main.rs && touch src/lib.rs tests/sync.rs && cargo build --release --locked
 COPY licenses.sh /
 RUN mkdir -p /out/licenses && /licenses.sh Cargo.toml > /out/licenses/server-crates.txt
+COPY server/Cargo.toml server/Cargo.lock ./
 COPY server/src/ src/
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked
 
 # ---- the source of alass and ffmpeg, which their licences ask for: docker build --target source -o source . ----
-FROM alass AS alass-source
-RUN cp -r "$CARGO_HOME"/registry/src/*/alass-cli-2.0.0 / && cd /alass-cli-2.0.0 && mkdir .cargo \
- && cargo vendor --locked > .cargo/config.toml && tar -C / -czf /alass-cli-2.0.0-source.tar.gz alass-cli-2.0.0
+FROM rust AS alass-source
+ADD --checksum=sha256:bd07906551bf0feae78f1d6a03d2c880bab8dded23f62949647a149a05e95ee8 \
+    https://static.crates.io/crates/alass-cli/alass-cli-2.0.0.crate /
+WORKDIR /alass-cli-2.0.0
+RUN tar -xzf /alass-cli-2.0.0.crate -C / && mkdir .cargo && cargo vendor --locked > .cargo/config.toml \
+ && tar -C / -czf /alass-cli-2.0.0-source.tar.gz alass-cli-2.0.0
 FROM scratch AS source
 COPY --from=alass-source /alass-cli-2.0.0-source.tar.gz /
-COPY --from=ffmpeg /src/ffmpeg.tar.xz /ffmpeg-9.0.3.tar.xz
+COPY --from=ffmpeg-source / /
 
 # ---- what is needed of Alpine Linux: a shell and three libraries, but no package manager ----
 # The links to busybox are made by hand, as its own script doesn't run while another platform is emulated.
@@ -103,16 +113,19 @@ RUN mkdir -p etc root sbin tmp usr/bin usr/sbin && chmod 700 root && chmod 1777 
  && xargs -n 1 ln -sf /bin/busybox < etc/busybox-paths.d/busybox \
  && rm -r etc/apk usr/share/apk var/log/apk.log
 
+FROM scratch AS licenses
+COPY LICENSE THIRD-PARTY.md /
+COPY --from=web /out/licenses/ /
+COPY --from=ffmpeg /out/licenses/ /
+COPY --from=alass /out/licenses/ /
+COPY --from=transcriber /out/licenses/ /
+COPY --from=server /out/licenses/ /
+
 # ---- everything together ----
 FROM scratch
 COPY --from=root /out/ /
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-COPY LICENSE THIRD-PARTY.md /usr/share/licenses/alass-dashboard/
-COPY --from=web /out/licenses/ /usr/share/licenses/alass-dashboard/
-COPY --from=ffmpeg /out/licenses/ /usr/share/licenses/alass-dashboard/
-COPY --from=alass /out/licenses/ /usr/share/licenses/alass-dashboard/
-COPY --from=transcriber /out/licenses/ /usr/share/licenses/alass-dashboard/
-COPY --from=server /out/licenses/ /usr/share/licenses/alass-dashboard/
+COPY --from=licenses / /usr/share/licenses/alass-dashboard/
 COPY --from=ffmpeg /out/bin/ffmpeg /out/bin/ffprobe /usr/local/bin/
 COPY --from=ffmpeg /out/lib/ /usr/local/lib/
 COPY --from=alass /out/bin/alass-cli /usr/local/bin/alass

@@ -12,9 +12,56 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  server:
+  # The same code is only tested once: the jobs below are skipped when an earlier run was successful with the same files.
+  # A new tag then publishes the images that this run has tested.
+  known:
     # a pull request from a branch of this repository has been built by its push already
     if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.look.outputs.run }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Compare the tag with the version in Cargo.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' server/Cargo.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_REF == refs/tags/v* && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+      - name: Look for a run that has tested these files
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Only pushes to this repository count, as a pull request can change what its run does
+        run: |
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=push&status=success&per_page=50" --jq \
+            '.workflow_runs[] | select(.event == "push" and .head_repository.full_name == env.GITHUB_REPOSITORY) | "\(.id) \(.head_sha)"') \
+            || echo "::warning::Could not look for earlier runs, so everything is tested"
+          while read -r run commit; do
+            git diff --quiet "$commit" HEAD -- . ':!README.md' ':!docs' ':!unraid' ':!ca_profile.xml' ':!docker-compose.yml' 2> /dev/null || continue
+            if [[ $GITHUB_REF == refs/tags/v* ]]; then
+              complete=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq \
+                '[.artifacts[] | select(.expired | not) | .name] | contains(["image-amd64", "image-arm64", "source"])') || continue
+              [[ $complete == true ]] || continue
+            fi
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "Tested in [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run) of ${commit:0:7} already" | tee -a "$GITHUB_STEP_SUMMARY"
+            break
+          done <<< "$runs"
+
+  server:
+    needs: known
+    if: needs.known.outputs.run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -22,27 +69,21 @@ jobs:
         working-directory: server
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Compare the tag with the version in Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
-            exit 1
-          fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             server/target
-          key: server-${{ hashFiles('server/Cargo.lock') }}
+          key: server-1.100-${{ hashFiles('server/Cargo.lock') }}
+          restore-keys: server-1.100-
       - run: rustup toolchain install 1.100 --profile minimal -c rustfmt,clippy && rustup default 1.100
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
   web:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    needs: known
+    if: needs.known.outputs.run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -60,7 +101,8 @@ jobs:
       - run: npm run build
 
   image:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    needs: known
+    if: needs.known.outputs.run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -72,110 +114,121 @@ jobs:
     name: image (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write # for the cache, and only reading in a pull request from a fork
     env:
       IMAGE: alass-dashboard:test
-      CONTAINER: alass-dashboard
+      ARCHIVE: ${{ github.workspace }}/${{ matrix.arch }}.tar
       MEDIA: ${{ github.workspace }}/media
+      CACHE: type=registry,ref=ghcr.io/${{ github.repository }}/cache:${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
+      # before the image is built, as the server waits until a video is a minute old
+      - name: Make the videos for the tests
+        run: node e2e/setup.mjs
+      - name: Install a complete ffmpeg to compare with, in the background
+        # the package mirror hangs now and then
+        run: |
+          install() {
+            for try in 1 2 3; do
+              if sudo timeout -k 10 120 sh -c 'dpkg --configure -a && apt-get update -qq && apt-get install -qq --no-install-recommends ffmpeg'; then
+                break
+              fi
+              echo "Try $try to install ffmpeg failed"
+            done
+            touch "$RUNNER_TEMP/ffmpeg.done"
+          }
+          install > "$RUNNER_TEMP/ffmpeg.log" 2>&1 < /dev/null &
+      - name: Sign in to the registry with the cache
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           # the same image twice: one to test here, and a file that can be published
           outputs: |
             type=docker
-            type=oci,dest=${{ runner.temp }}/${{ matrix.arch }}.tar
+            type=oci,dest=${{ env.ARCHIVE }}
           provenance: false
           tags: ${{ env.IMAGE }}
-          build-args: VERSION=${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
-
-      - name: Start the container
+          build-args: VERSION=${{ needs.known.outputs.version }}
+          cache-from: ${{ env.CACHE }}
+          cache-to: ${{ github.event_name == 'push' && format('{0},mode=max,ignore-error=true', env.CACHE) || '' }}
+      - name: Wait for ffmpeg
+        timeout-minutes: 7
         run: |
-          mkdir -p "$MEDIA"
-          docker run -d --name "$CONTAINER" -p 8899:8899 --add-host host.docker.internal:host-gateway \
-            -e PUID="$(id -u)" -e PGID="$(id -g)" -e SPEECH_THREADS=4 \
-            -v config:/config -v "$MEDIA:/media" "$IMAGE"
-          timeout 60 sh -c 'until [ "$(docker inspect -f {{.State.Health.Status}} "$CONTAINER")" = healthy ]; do sleep 1; done'
-          sleep 5
-          {
-            echo "| ${{ matrix.arch }} | |"
-            echo "| --- | --- |"
-            echo "| Image | $(docker image inspect -f '{{.Size}}' "$IMAGE" | awk '{ printf "%.1f MB", $1 / 1e6 }') |"
-            echo "| Compressed | $(docker save "$IMAGE" | gzip -6 | wc -c | awk '{ printf "%.1f MB", $1 / 1e6 }') |"
-            echo "| Memory when idle | $(docker exec "$CONTAINER" awk '/VmRSS/ { printf "%.1f MB", $2 / 1024 }' /proc/1/status) |"
-            echo "| Processor time after start | $(docker exec "$CONTAINER" awk '{ printf "%.2f s", ($14 + $15) / 100 }' /proc/1/stat) |"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          until [ -e "$RUNNER_TEMP/ffmpeg.done" ]; do sleep 1; done
+          tail -n 20 "$RUNNER_TEMP/ffmpeg.log"
+          ffmpeg -version
 
-      - name: Install a complete ffmpeg to compare with
-        timeout-minutes: 8
-        # the package mirror hangs now and then
-        run: |
-          for try in 1 2 3; do
-            if sudo timeout -k 10 120 sh -c 'dpkg --configure -a && apt-get update -qq && apt-get install -qq --no-install-recommends ffmpeg > /dev/null'; then
-              exit 0
-            fi
-            echo "::warning::Try $try to install ffmpeg failed"
-          done
-          exit 1
-
-      - name: Test the container
-        env:
-          BAZARR: http://host.docker.internal:6767
-        run: node --test --test-reporter=spec e2e/
-
-      - name: Show the container's log
-        if: always()
-        run: docker logs "$CONTAINER"
+      - name: Test the image
+        run: node --test --test-concurrency=5 --test-reporter=spec e2e/
 
       - name: Keep the tested image for publishing
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-${{ matrix.arch }}
-          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
+          path: ${{ env.ARCHIVE }}
           compression-level: 0
           retention-days: 7
+          overwrite: true
 
-      - name: Collect the source of alass and ffmpeg
-        if: startsWith(github.ref, 'refs/tags/v') && matrix.arch == 'amd64'
-        run: docker buildx build --target source --output "$RUNNER_TEMP/source" --cache-from type=gha,scope=amd64 .
+  # what the licences of alass and ffmpeg ask for, to be attached to a release with other versions of them
+  source:
+    needs: known
+    if: github.event_name == 'push' && needs.known.outputs.run == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker buildx build --target source --output "$RUNNER_TEMP/source" .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v') && matrix.arch == 'amd64'
         with:
           name: source
           path: ${{ runner.temp }}/source
           compression-level: 0
+          retention-days: 7
+          overwrite: true
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [server, web, image]
+    # also when the jobs before it were skipped
+    if: ${{ !cancelled() && !failure() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [known, server, web, image, source]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: read # for the images of another run
       packages: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: image-*
           merge-multiple: true
+          run-id: ${{ needs.known.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Publish the tested images under one name
         env:
           TOKEN: ${{ github.token }}
           IMAGE: ghcr.io/${{ github.repository }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          images=()
+          images=() copies=()
           for arch in amd64 arm64; do
             digest=$(skopeo inspect --format '{{.Digest}}' "oci-archive:$arch.tar")
-            skopeo copy --preserve-digests "oci-archive:$arch.tar" "docker://$IMAGE@$digest"
+            skopeo copy --preserve-digests "oci-archive:$arch.tar" "docker://$IMAGE@$digest" &
+            copies+=($!)
             images+=("$IMAGE@$digest")
           done
+          for copy in "${copies[@]}"; do wait "$copy"; done
           version=${GITHUB_REF_NAME#v}
           tags=(-t "$IMAGE:$version")
           # a version such as 2.1.0-beta.1 is only for those who ask for it
@@ -192,6 +245,7 @@ jobs:
   # as anybody would, without logging in. This fails as long as the package is private
   pull:
     name: pull (${{ matrix.arch }})
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     needs: publish
     strategy:
       fail-fast: false
@@ -212,4 +266,4 @@ jobs:
           timeout 60 sh -c 'until [ "$(docker inspect -f {{.State.Health.Status}} app)" = healthy ]; do sleep 1; done' || { docker logs app; exit 1; }
           docker logs app
           docker image inspect -f '{{.Architecture}} {{.RepoDigests}} {{json .Config.Labels}}' "$image"
-          docker image inspect -f '{{.Architecture}}' "$image" | grep -qx ${{ matrix.arch }}
+          [ "$(docker image inspect -f '{{.Architecture}}' "$image")" = ${{ matrix.arch }} ]

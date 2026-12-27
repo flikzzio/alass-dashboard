@@ -32,7 +32,7 @@ const CASES = [
   ["sample.h264-flac.mkv", "libx264", ["flac"]],
   ["sample.h264-opus.mkv", "libx264", ["libopus", ...SURROUND, "-mapping_family", "1"]],
   ["sample.h264-pcm.mkv", "libx264", ["pcm_s24le"]],
-  ["sample.mpeg4-vorbis.mkv", "mpeg4", ["libvorbis"]],
+  ["sample.mpeg4-vorbis.mkv", "mpeg4", ["vorbis", "-strict", "-2", "-ac", "2"]],
   ["sample.h264-aac.mp4", "libx264", ["aac", ...SURROUND], "mov_text"],
   ["sample.hevc-alac.mp4", "libx265", ["alac"]],
   ["sample.h264-ac3.ts", "libx264", ["ac3"]],

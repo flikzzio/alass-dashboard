@@ -1,32 +1,26 @@
-// A container with a password, started as an ordinary user with a read-only root:
+// A container with a password, started as an ordinary user:
 //   IMAGE  the image to test
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { IMAGE, docker, removeContainer, startContainer, until } from "./setup.mjs";
 
-const IMAGE = process.env.IMAGE;
 const skip = !IMAGE;
-const URL_ = "http://127.0.0.1:8898/api";
+const NAME = "alass-dashboard-login", URL_ = "http://127.0.0.1:8898/api";
 const password = randomBytes(12).toString("hex");
 // Unraid passes on every field of its form, filled in or not
 const EMPTY = ["PUID", "PGID", "UMASK", "PORT", "AUTH_USERNAME", "ALLOWED_HOSTS", "SPEECH_MODEL", "SPEECH_THREADS", "SPEECH_BEAM", "SYNC_WORKERS",
   "CATCH_UP_MINUTES", "BACKUP_DAYS"].flatMap((name) => ["-e", `${name}=`]);
-const docker = (...args) => execFileSync("docker", args, { encoding: "utf8" });
 const post = (path, body, headers = {}) =>
   fetch(URL_ + path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
 
 before(async () => {
   if (skip) return;
-  docker("run", "-d", "--name", "with-login", "-p", "8898:8899", "--user", "1234:1234", "--read-only", "--cap-drop", "ALL",
-    "--tmpfs", "/tmp", "--tmpfs", "/config:uid=1234,gid=1234", "-e", `AUTH_PASSWORD=${password}`, ...EMPTY, IMAGE);
-  for (let i = 0; ; i++) {
-    if (await fetch(URL_.replace("/api", "/healthz")).then((r) => r.ok, () => false)) return;
-    assert.ok(i < 100, `it did not start:\n${docker("logs", "with-login")}`);
-    await new Promise((r) => setTimeout(r, 200));
-  }
+  startContainer(NAME, 8898, "--user=1234:1234", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--tmpfs=/tmp", "--tmpfs=/config:uid=1234,gid=1234",
+    "-e", `AUTH_PASSWORD=${password}`, ...EMPTY);
+  await until("the server", () => fetch(URL_.replace("/api", "/healthz")).then((r) => r.ok, () => false), 30);
 });
-after(() => skip || docker("rm", "-f", "with-login"));
+after(() => skip || removeContainer(NAME));
 
 test("signing in", { skip }, async () => {
   const session = await fetch(`${URL_}/session`);
@@ -48,9 +42,9 @@ test("signing in", { skip }, async () => {
 });
 
 test("empty settings count as not set", { skip }, () => {
-  docker("exec", "with-login", "alass-dashboard", "health");
+  docker("exec", NAME, "alass-dashboard", "health");
 });
 
 test("it doesn't run as root", { skip }, () => {
-  assert.match(docker("exec", "with-login", "cat", "/proc/1/status"), /Uid:\s+1234\s+1234/);
+  assert.match(docker("exec", NAME, "cat", "/proc/1/status"), /Uid:\s+1234\s+1234/);
 });
