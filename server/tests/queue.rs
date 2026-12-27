@@ -1,4 +1,4 @@
-//! Jobs, batches and what a crash leaves behind, with a real database but without Bazarr or any media.
+//! Jobs, batches and what a crash leaves behind, with a real database but without any media.
 
 use alass_dashboard::{
     app::App,
@@ -10,13 +10,15 @@ use alass_dashboard::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 struct Place {
@@ -77,7 +79,7 @@ impl Place {
     }
 
     fn file(&self, id: i64) -> PathBuf {
-        self.dir.path().join(format!("{id}.en.srt"))
+        format!("{}/{id}.en.srt", self.dir.path().display()).into()
     }
 
     fn add(&self, action: &'static str, source: &'static str, subtitles: &[&[i64]]) -> Added {
@@ -286,4 +288,70 @@ fn a_task_ends_once_its_result_can_be_saved() {
     wait("both tasks", || all(&p.states(job), "failed"));
     assert!(queue::job(&p.app, job).unwrap().unwrap()["job"]["finished"].is_i64());
     p.app.queue.stop(Duration::from_secs(5));
+}
+
+/// A Bazarr with one film, for which it has downloaded a subtitle.
+fn bazarr() -> String {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    thread::spawn(move || {
+        for mut client in server.incoming().flatten() {
+            let lines = BufReader::new(&client).lines().map_while(Result::ok).take_while(|l| !l.is_empty());
+            let request: Vec<String> = lines.collect();
+            let subtitle = "/movies/1.en.srt";
+            let data = match request[0].split([' ', '?']).nth(1).unwrap() {
+                "/api/movies/history" => json!([{ "action": 1, "radarrId": 1, "subtitles_path": subtitle }]),
+                "/api/movies" => json!([{
+                    "radarrId": 1, "title": "Film", "path": "/movies/film.mkv",
+                    "subtitles": [{ "name": "English", "code2": "en", "path": subtitle }],
+                }]),
+                _ => json!([]),
+            };
+            let body = json!({ "data": data }).to_string();
+            let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+            client.write_all((head + &body).as_bytes()).unwrap();
+        }
+    });
+    url
+}
+
+/// Catching up is for downloads that Bazarr didn't tell us about. One whose sync has ended isn't, whatever the end was.
+#[test]
+fn catching_up_brings_nothing_back() {
+    let p = Place::new();
+    let folders = json!([["/movies", p.dir.path().to_string_lossy()]]).to_string();
+    p.app.db.get().execute("UPDATE libraries SET url = ?, folders = ? WHERE id = 1", [bazarr(), folders]).unwrap();
+    let downloaded = |seconds_ago: u64| {
+        let file = fs::File::options().write(true).open(p.file(1)).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(seconds_ago)).unwrap();
+    };
+    let jobs = || -> i64 {
+        worker::catch_up(&p.app).unwrap();
+        p.app.db.get().query_row("SELECT count(*) FROM jobs WHERE source = 'catch-up'", [], |r| r.get(0)).unwrap()
+    };
+
+    downloaded(600);
+    assert_eq!(jobs(), 1, "a missed download is synced");
+    assert_eq!(jobs(), 1, "it is in the queue already");
+    queue::cancel(&p.app, Scope::Job(1)).unwrap();
+    assert_eq!(jobs(), 1, "cancelled by the user");
+
+    queue::retry(&p.app, 1).unwrap();
+    p.set("UPDATE tasks SET state = 'running', tries = 3");
+    queue::recover(&p.app).unwrap();
+    assert!(all(&p.states(1), "failed"));
+    assert_eq!(jobs(), 1, "given up after three crashes");
+
+    queue::retry(&p.app, 1).unwrap();
+    worker::start(&p.app);
+    wait("the sync", || all(&p.states(1), "failed"));
+    p.app.queue.stop(Duration::from_secs(5));
+    assert_eq!(jobs(), 1, "failed, as the film isn't there");
+
+    p.set("UPDATE tasks SET created = created - 500");
+    downloaded(400);
+    assert_eq!(jobs(), 2, "another subtitle since then");
+    p.set("DELETE FROM jobs");
+    downloaded(31 * 86400);
+    assert_eq!(jobs(), 0, "too old to know what was done about it");
 }

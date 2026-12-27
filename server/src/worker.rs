@@ -32,6 +32,8 @@ const SETTLED: i64 = 60;
 const PATIENCE: i64 = 90 * 60;
 /// How long Bazarr gets to come up with another subtitle.
 const SEARCH_LIMIT: i64 = 20 * 60;
+/// Finished jobs are deleted after this time.
+const MEMORY: i64 = 30 * 86400;
 
 enum Outcome {
     End(End, String),
@@ -684,9 +686,11 @@ fn catch_up_library(app: &App, l: &Library) -> Result<()> {
             let (1..=3, Some(remote)) = (h.action, &h.subtitles_path) else { continue };
             let Some(path) = l.to_local(remote).filter(|p| p.ends_with(".srt")) else { continue };
             let Ok(stamp) = files::stamp(Path::new(&path)) else { continue };
-            // files from before the library was added are the user's to sync, and Bazarr's own message may still come
-            if stamp.modified < l.added * 1000
-                || stamp.modified > (db::now() - 300) * 1000
+            // files from before the library was added are the user's to sync, what was done about old ones is forgotten,
+            // and for new ones Bazarr's own message may still come
+            let now = db::now();
+            if stamp.modified < l.added.max(now - MEMORY) * 1000
+                || stamp.modified > (now - 300) * 1000
                 || is_known(app, l, &path, stamp)?
             {
                 continue;
@@ -712,12 +716,14 @@ fn catch_up_library(app: &App, l: &Library) -> Result<()> {
     Ok(())
 }
 
-/// True when this version of the file has a result already, or is about to get one.
+/// True when this version of the file has a result already or is about to get one. A sync that was cancelled or failed
+/// counts as well, or it would come back again and again.
 fn is_known(app: &App, l: &Library, path: &str, stamp: Stamp) -> Result<bool> {
     Ok(app.db.get().query_row(
         "SELECT EXISTS (SELECT 1 FROM subtitles s WHERE s.library_id = ?1 AND s.path = ?2 AND (
              (s.size = ?3 AND s.modified = ?4)
-             OR EXISTS (SELECT 1 FROM tasks WHERE subtitle_id = s.id AND state IN ('queued', 'running'))))",
+             OR EXISTS (SELECT 1 FROM tasks WHERE subtitle_id = s.id
+                 AND (state IN ('queued', 'running') OR (action = 'sync' AND created >= ?4 / 1000)))))",
         params![l.id, path, stamp.size as i64, stamp.modified],
         |r| r.get(0),
     )?)
@@ -744,7 +750,7 @@ pub fn clean_up(app: &App) -> Result<()> {
             app.db.get().execute("UPDATE results SET backup = NULL WHERE backup = ?", [name])?;
         }
     }
-    app.db.get().execute("DELETE FROM jobs WHERE finished < ?", [db::now() - 30 * day])?;
+    app.db.get().execute("DELETE FROM jobs WHERE finished < ?", [db::now() - MEMORY])?;
 
     let videos: Vec<(String, PathBuf)> = {
         let c = app.db.get();

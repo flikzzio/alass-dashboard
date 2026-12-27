@@ -161,7 +161,7 @@ Libraries are set up in the dashboard. Everything else is an environment variabl
 | `SPEECH_THREADS` | up to 3 | Processor cores for transcribing |
 | `SPEECH_BEAM` | `5` | 1 to 8. `1` is faster and needs less memory, but is a little less exact |
 | `SYNC_WORKERS` | `1` | Subtitles synced at the same time, up to 16 |
-| `CATCH_UP_MINUTES` | `15` | How often to look for missed downloads. `0` turns it off |
+| `CATCH_UP_MINUTES` | `15` | How often to look for missed downloads of the last 30 days. `0` turns it off |
 | `BACKUP_DAYS` | `60` | How long earlier versions are kept |
 | `PORT` | `8899` | Port inside the container |
 
