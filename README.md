@@ -191,7 +191,8 @@ flowchart LR
     E --> F
 ```
 
-The audio is transcribed once per video, with the time of every word. Later syncs of the same video reuse it.
+The audio is transcribed once per video, with the time of every word. Later syncs of the same video reuse it. If the
+speech model can't be downloaded, syncs wait and try again for up to a day.
 
 <details>
 <summary><b>The steps and thresholds in detail</b></summary>
@@ -291,14 +292,16 @@ speech model. **Replace all** has Bazarr ban the current versions and look for o
 cd server && cargo test
 cd web && npm install && npm run dev     # expects a server on port 8899
 docker build -t alass-dashboard:test .
+IMAGE=alass-dashboard:test node --test e2e/     # on Linux, with a complete ffmpeg to compare with
 ```
 
 Outside the container, `CONFIG_DIR`, `WEB_DIR`, `FFMPEG`, `FFPROBE`, `ALASS`, `TRANSCRIBER` and `VAD_MODEL` tell the server
 where its parts are.
 
-[`build.yml`](.github/workflows/build.yml) shows how the end-to-end tests are started. For a version tag such as `v2.0.0`,
-which has to match `server/Cargo.toml`, it also publishes the image once all tests have passed. The run keeps the source of
-alass and FFmpeg as an artifact named `source`, to be attached to the release.
+[`build.yml`](.github/workflows/build.yml) tests every push, unless the same code has been tested before. For a version tag
+such as `v2.1.0`, which has to match `server/Cargo.toml`, it publishes the images that were tested. Every run also keeps
+the source of alass and FFmpeg for a week as an artifact named `source`, to be attached to a release that has other
+versions of them than the last one.
 
 </details>
 
