@@ -76,7 +76,7 @@ WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./
 COPY server/.cargo/ .cargo/
 # the dependencies alone first, so that they stay cached until the lock file changes
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs && cargo build --release --locked
+RUN mkdir src tests && echo 'fn main() {}' > src/main.rs && touch src/lib.rs tests/sync.rs && cargo build --release --locked
 COPY licenses.sh /
 RUN mkdir -p /out/licenses && /licenses.sh Cargo.toml > /out/licenses/server-crates.txt
 COPY server/src/ src/
