@@ -96,6 +96,11 @@ services:
     ports:
       - 8899:8899
     restart: unless-stopped
+    read_only: true
+    tmpfs: /tmp
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]
 ```
 
 **2. Connect Bazarr.** Open `http://YOUR-SERVER:8899` and enter Bazarr's address and API key. The dashboard suggests which
@@ -240,6 +245,10 @@ speech model. **Replace all** has Bazarr ban the current versions and look for o
   **Settings**. API keys never leave the server.
 - Without a password, the dashboard only answers to IP addresses and local names, so that a website can't reach it through
   a DNS trick. Set `ALLOWED_HOSTS=subs.example.com` when you open it under a public name.
+- The container has a read-only file system and only the rights it needs to hand `/config` over to `PUID` and `PGID`. Then
+  the server runs as that user. An update doesn't change the options of a container that already exists: add those of the
+  [compose file](docker-compose.yml) to yours, or `ExtraParams` of the [template](unraid/alass-dashboard.xml) to **Extra
+  Parameters** on Unraid.
 
 > [!IMPORTANT]
 > Without `AUTH_PASSWORD`, anyone in your network can use the dashboard. Set one if it can be reached from outside.

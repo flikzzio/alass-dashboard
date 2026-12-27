@@ -110,9 +110,11 @@ impl Kept {
 #[cfg(unix)]
 fn keep_owner(tmp: &Path, old: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
+    // the permissions first, as only the owner may change them
+    fs::set_permissions(tmp, old.permissions())?;
     // changing the owner needs privileges we may not have; the content matters more
     let _ = std::os::unix::fs::chown(tmp, Some(old.uid()), Some(old.gid()));
-    fs::set_permissions(tmp, old.permissions())
+    Ok(())
 }
 
 #[cfg(unix)]
