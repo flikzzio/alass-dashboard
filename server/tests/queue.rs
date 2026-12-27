@@ -265,3 +265,25 @@ fn pages_and_workers_do_not_block_each_other() {
     over.store(true, Relaxed);
     p.app.queue.stop(Duration::from_secs(5));
 }
+
+/// On a full disk the end of a task can't be saved at first. It used to count as running until the next restart.
+#[test]
+fn a_task_ends_once_its_result_can_be_saved() {
+    let p = Place::new();
+    p.set(
+        "CREATE TRIGGER full BEFORE UPDATE ON tasks WHEN new.finished IS NOT NULL
+         BEGIN SELECT raise(ABORT, 'database or disk is full'); END",
+    );
+    let job = p.add("sync", "manual", &[&[1, 2]]).jobs[0];
+    worker::start(&p.app);
+    // there are no videos, so the first task has nothing to do but to end
+    wait("the first task", || p.states(job)[0].1 == "running");
+    thread::sleep(Duration::from_millis(200));
+    let open = p.states(job);
+    assert_eq!((open[0].1.as_str(), open[1].1.as_str()), ("running", "queued"));
+    p.set("DROP TRIGGER full");
+    p.app.queue.wake();
+    wait("both tasks", || all(&p.states(job), "failed"));
+    assert!(queue::job(&p.app, job).unwrap().unwrap()["job"]["finished"].is_i64());
+    p.app.queue.stop(Duration::from_secs(5));
+}

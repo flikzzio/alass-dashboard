@@ -109,6 +109,12 @@ impl Queue {
         self.state.lock().unwrap().stopping
     }
 
+    /// Waits for some time, or less if something happens. False once the service is stopping.
+    pub fn rest(&self, time: Duration) -> bool {
+        let s = self.state.lock().unwrap();
+        !s.stopping && !self.wake.wait_timeout(s, time).unwrap().0.stopping
+    }
+
     pub fn live(&self, task: i64) -> Option<Arc<Live>> {
         self.state.lock().unwrap().running.get(&task).cloned()
     }
@@ -384,12 +390,21 @@ pub fn progress(app: &App, task: &Task, live: &Live, share: f64) {
 
 pub fn finish(app: &App, task: &Task, live: &Live, end: End, message: &str) -> Result<()> {
     let log = live.log().join("\n");
-    app.db.get().execute(
-        "UPDATE tasks SET state = ?, finished = ?, message = ?, log = ? WHERE id = ?",
-        params![end.name(), now(), message, log, task.id],
-    )?;
+    let closed = {
+        let mut c = app.db.get();
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE tasks SET state = ?, finished = ?, message = ?, log = ? WHERE id = ?",
+            params![end.name(), now(), message, log, task.id],
+        )?;
+        let closed = close_job(&tx, task.job)?;
+        tx.commit()?;
+        closed
+    };
     release(app, task);
-    close_job(app, task.job)?;
+    if closed {
+        app.emit("job", json!({ "id": task.job }));
+    }
     app.emit("task", json!({ "id": task.id, "job": task.job, "state": end, "subtitle": task.subtitle }));
     Ok(())
 }
@@ -405,21 +420,20 @@ pub fn put_off(app: &App, task: &Task, until: i64, why: &str) -> Result<()> {
     Ok(())
 }
 
-fn release(app: &App, task: &Task) {
+/// Lets go of a task that isn't worked on any more. One whose state wasn't saved starts again after a restart.
+pub fn release(app: &App, task: &Task) {
     app.queue.state.lock().unwrap().running.remove(&task.id);
     app.queue.wake.notify_all();
 }
 
-fn close_job(app: &App, job: i64) -> Result<()> {
-    let done = app.db.get().execute(
+/// Ends a job whose last task has ended.
+fn close_job(c: &Connection, job: i64) -> Result<bool> {
+    let done = c.execute(
         "UPDATE jobs SET finished = ?1 WHERE id = ?2 AND finished IS NULL
              AND NOT EXISTS (SELECT 1 FROM tasks WHERE job_id = ?2 AND state IN ('queued', 'running'))",
         [now(), job],
     )?;
-    if done > 0 {
-        app.emit("job", json!({ "id": job }));
-    }
-    Ok(())
+    Ok(done > 0)
 }
 
 /// What to cancel.
@@ -477,7 +491,7 @@ pub fn cancel(app: &App, scope: Scope) -> Result<()> {
     jobs.sort();
     jobs.dedup();
     for job in jobs {
-        close_job(app, job)?;
+        close_job(&app.db.get(), job)?;
         app.emit("job", json!({ "id": job }));
     }
     // a replacement that a crash had put back into the queue may have left its file missing

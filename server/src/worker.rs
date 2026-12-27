@@ -55,25 +55,32 @@ fn run(app: &App, task: &Task, live: &Live) {
     let work = || if task.action == "sync" { sync_subtitle(app, task, live) } else { fetch_subtitle(app, task, live) };
     let result =
         catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(anyhow!("an unexpected error stopped it")));
-    let done = match result {
+    let outcome = match result {
         // a shutdown cancels everything, and the tasks continue after the restart
-        Err(e) if e.is::<Cancelled>() && app.queue.stopping() => {
-            queue::put_off(app, task, 0, "Interrupted by a restart")
-        }
-        Err(e) if e.is::<Cancelled>() => queue::finish(app, task, live, End::Cancelled, "Cancelled"),
+        Err(e) if e.is::<Cancelled>() && app.queue.stopping() => Outcome::Later(0, "Interrupted by a restart".into()),
+        Err(e) if e.is::<Cancelled>() => Outcome::End(End::Cancelled, "Cancelled".into()),
         Err(e) => {
             let why = format!("{e:#}");
             eprintln!("{} [{}]: {why}", task.label, task.language);
-            queue::finish(app, task, live, End::Failed, &why)
+            Outcome::End(End::Failed, why)
         }
-        Ok(Outcome::End(end, message)) => {
-            println!("{} [{}]: {message}", task.label, task.language);
-            queue::finish(app, task, live, end, &message)
+        Ok(outcome) => {
+            if let Outcome::End(_, message) = &outcome {
+                println!("{} [{}]: {message}", task.label, task.language);
+            }
+            outcome
         }
-        Ok(Outcome::Later(at, why)) => queue::put_off(app, task, at, &why),
     };
-    if let Err(e) = done {
-        eprintln!("could not save the result of a task: {e:#}");
+    let save = || match &outcome {
+        Outcome::End(end, message) => queue::finish(app, task, live, *end, message),
+        Outcome::Later(at, why) => queue::put_off(app, task, *at, why),
+    };
+    // a task that is never marked as ended would block its video, so wait until a full disk has room again
+    while let Err(e) = save() {
+        eprintln!("could not save the result of a task, trying again: {e:#}");
+        if !app.queue.rest(Duration::from_secs(30)) {
+            return queue::release(app, task);
+        }
     }
 }
 
