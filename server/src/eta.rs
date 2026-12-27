@@ -213,15 +213,17 @@ pub fn of(app: &App) -> Result<Times> {
     let (rows, samples) = {
         let c = app.db.get();
         let rows = open(&c, app.config.speech.is_some())?;
-        if rows.is_empty() {
-            *LOOKED_UP.lock().unwrap() = None;
-            return Ok(Times::default());
-        }
-        (rows, samples(&c)?)
+        let samples = if rows.is_empty() { Samples::default() } else { samples(&c)? };
+        (rows, samples)
     };
+    // never held together with the database or the queue, as a worker holds the queue while it waits for the database
+    let mut looked_up = LOOKED_UP.lock().unwrap();
+    if rows.is_empty() {
+        *looked_up = None;
+        return Ok(Times::default());
+    }
     let folder = app.folder("cache");
     let transcript = |key: &str| folder.join(format!("{key}.words")).exists();
-    let mut looked_up = LOOKED_UP.lock().unwrap();
     let known = looked_up.get_or_insert_default();
     let (mut cached, mut seen, mut lookups) = (HashSet::new(), HashSet::new(), 0);
     for (task, keys) in rows.iter().filter(|(t, _)| t.listens) {
@@ -239,6 +241,7 @@ pub fn of(app: &App) -> Result<Times> {
             cached.insert(task.video.clone());
         }
     }
+    drop(looked_up);
     let open: Vec<Open> = rows
         .into_iter()
         .map(|(mut t, _)| {

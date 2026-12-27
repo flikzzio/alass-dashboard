@@ -4,11 +4,20 @@ use alass_dashboard::{
     app::App,
     config::{Config, Tools},
     files::Kept,
-    queue::{self, Added, NewJob, NewTask, Scope},
+    queue::{self, Added, End, NewJob, NewTask, Scope},
     worker,
 };
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 struct Place {
     app: Arc<App>,
@@ -127,6 +136,14 @@ fn all(states: &[(String, String)], state: &str) -> bool {
     states.iter().all(|(_, s)| s == state)
 }
 
+fn wait(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn a_batch_is_cancelled_as_a_whole() {
     let p = Place::new();
@@ -210,4 +227,41 @@ fn cancelling_after_a_crash_brings_the_file_back() {
     queue::cancel(&p.app, Scope::Job(job)).unwrap();
     assert_eq!(fs::read_to_string(p.file(1)).unwrap(), "old 1");
     assert!(!p.kept(1), "another try backs up the file it finds then");
+}
+
+/// Pages work out the time left while the workers empty the queue. All of them need the same locks.
+#[test]
+fn pages_and_workers_do_not_block_each_other() {
+    let p = Arc::new(Place::new());
+    let (finished, over) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    for lane in ["sync", "download"] {
+        let (p, finished) = (p.clone(), finished.clone());
+        thread::spawn(move || {
+            while let Some((task, live)) = queue::next(&p.app, lane) {
+                queue::finish(&p.app, &task, &live, End::Done, "").unwrap();
+                finished.fetch_add(1, Relaxed);
+            }
+        });
+    }
+    for _ in 0..12 {
+        let (p, over) = (p.clone(), over.clone());
+        thread::spawn(move || {
+            while !over.load(Relaxed) {
+                queue::jobs(&p.app, 30).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+    {
+        let (p, over) = (p.clone(), over.clone());
+        thread::spawn(move || {
+            for i in (0..).take_while(|_| !over.load(Relaxed)) {
+                p.add(["sync", "replace"][i % 2], "bazarr", &[&[i as i64 % 8 + 1]]);
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+    }
+    wait("150 tasks", || finished.load(Relaxed) >= 150);
+    over.store(true, Relaxed);
+    p.app.queue.stop(Duration::from_secs(5));
 }
