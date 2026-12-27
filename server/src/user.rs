@@ -38,6 +38,8 @@ pub fn drop_root(config: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Changes the owner of a folder and of everything in it. Only the folder itself has to work: one file that stays as it
+/// is, such as one mounted read-only, is no reason not to start.
 fn hand_over(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     let m = fs::symlink_metadata(path)?;
     if (m.uid(), m.gid()) != (uid, gid) && !m.is_symlink() {
@@ -45,8 +47,41 @@ fn hand_over(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     }
     if m.is_dir() {
         for entry in fs::read_dir(path)? {
-            hand_over(&entry?.path(), uid, gid)?;
+            let path = entry?.path();
+            if let Err(e) = hand_over(&path, uid, gid) {
+                eprintln!("could not change the owner of {}: {e}", path.display());
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    /// Tests don't run as root, who alone may give a file to somebody else. But everybody may give one to another group
+    /// of their own.
+    #[test]
+    fn one_file_that_cannot_be_handed_over_stops_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        let (uid, old) = fs::metadata(folder.path()).map(|m| (m.uid(), m.gid())).unwrap();
+        let mut groups = [0; 64];
+        let n = unsafe { libc::getgroups(groups.len() as _, groups.as_mut_ptr()) };
+        let new = groups[..n.max(0) as usize].iter().copied().find(|g| *g != old).unwrap_or(old);
+        for name in ["a", "b", "y", "z"] {
+            fs::write(path(name), "").unwrap();
+        }
+        fs::create_dir(path("locked")).unwrap();
+        fs::set_permissions(path("locked"), Permissions::from_mode(0o000)).unwrap();
+        let done = hand_over(folder.path(), uid, new);
+        fs::set_permissions(path("locked"), Permissions::from_mode(0o700)).unwrap();
+        done.unwrap();
+        for name in [".", "a", "b", "y", "z"] {
+            assert_eq!(fs::metadata(path(name)).unwrap().gid(), new, "{name}");
+        }
+        assert!(hand_over(&path("missing"), uid, new).is_err(), "the folder itself has to work");
+    }
 }
