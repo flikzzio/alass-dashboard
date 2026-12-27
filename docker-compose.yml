@@ -1,15 +1,16 @@
 services:
   alass-dashboard:
-    build: .
+    image: ghcr.io/flikzzio/alass-dashboard:latest
+    # build: .                      # instead of the line above, to build it yourself
     container_name: alass-dashboard
     environment:
-      PUID: 1000          # the user and group that own your media
+      PUID: 1000                    # the user and group that own your media
       PGID: 1000
-      # AUTH_PASSWORD: change-me      # turns on the login
-      # SPEECH_MODEL: small           # better in noisy films, slower
+      # AUTH_PASSWORD: change-me    # turns on the login
+      # SPEECH_MODEL: small         # better in noisy films, slower
     volumes:
       - ./config:/config
-      - /path/to/media:/media         # the folder that holds your shows and movies
+      - /path/to/media:/media       # the folder that holds your shows and movies
     ports:
       - 8899:8899
     restart: unless-stopped
