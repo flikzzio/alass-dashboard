@@ -79,3 +79,12 @@ for (const [file, video, audio, subtitle] of CASES) {
     }
   });
 }
+
+test("the default audio track is told apart from one with more channels", { skip }, () => {
+  here("ffmpeg", [
+    "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=440:r=48000:d=1", "-map", "0:a", "-map", "0:a", "-c:a", "ac3", "-ac:a:1", "6",
+    "-disposition:a:0", "default", "-disposition:a:1", "0", "sample.dub.mkv",
+  ]);
+  const shown = inImage("ffprobe", ["-v", "error", "-of", "json", "-show_entries", "stream=channels:stream_disposition=default,forced", "sample.dub.mkv"]);
+  assert.deepEqual(JSON.parse(shown).streams.map((s) => [s.channels, s.disposition.default]), [[1, 1], [6, 0]]);
+});
