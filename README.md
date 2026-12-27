@@ -66,8 +66,9 @@ needed (82 MB for `base`).
 ## How a subtitle is synced
 
 1. The audio track in the original language is transcribed once per video, with the time of every word.
-2. A subtitle in the spoken language is matched line by line with these words. This corrects a wrong start, cuts, and
-   another frame rate. It is also tried when the file's name doesn't tell the language, as in `Film.srt`.
+2. A subtitle in the spoken language is matched line by line with these words. This corrects a wrong start, cuts of
+   0.4 s or more, and another frame rate. It is also tried when the file's name doesn't tell the language, as in
+   `Film.srt`.
 3. A subtitle in another language is aligned with one in the spoken language, either next to the video or inside it,
    after that one has been matched to the speech.
 4. If too few lines match, the subtitle is compared with speech activity in sections of eight minutes. It is only

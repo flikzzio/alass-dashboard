@@ -18,6 +18,8 @@ const PENALTY: f64 = 3.0;
 const STEP: f64 = 0.02;
 /// Matched lines a stretch needs to keep an offset of its own.
 const MIN_SUPPORT: usize = 4;
+/// Cuts smaller than this are ignored (seconds): speech is timed loosely enough to look like one for minutes.
+const MIN_CUT: f64 = 0.4;
 /// Matched lines needed to say anything at all.
 const MIN_MATCHED: usize = 20;
 
@@ -253,11 +255,37 @@ fn fit(cues: &[Cue], measured: &[Option<f64>], known: &[f64]) -> (Vec<f64>, Vec<
         }
     }
     // that can push a block into the previous one, which then keeps its offset
-    for k in 1..blocks.len() {
-        if grid[path[k]] - grid[path[k - 1]] < -gap(k) {
-            path[k] = path[k - 1];
+    let keep_order = |path: &mut [usize]| {
+        for k in 1..blocks.len() {
+            if grid[path[k]] - grid[path[k - 1]] < -gap(k) {
+                path[k] = path[k - 1];
+            }
+        }
+    };
+    keep_order(&mut path);
+
+    // stretches that differ too little become one, the most alike first, with the offset that suits all their lines
+    let mut parts: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+    for (k, &q) in path.iter().enumerate() {
+        match parts.last_mut() {
+            Some((r, p)) if *p == q => r.end = k + 1,
+            _ => parts.push((k..k + 1, q)),
         }
     }
+    while let Some((j, steps)) = (1..parts.len()).map(|j| (j, parts[j].1.abs_diff(parts[j - 1].1))).min_by_key(|x| x.1)
+        && (steps as f64 + 0.5) * STEP < MIN_CUT
+    {
+        let range = parts[j - 1].0.start..parts[j].0.end;
+        let total = |q: usize| -> f64 { range.clone().map(|k| cost(k, q)).sum() };
+        let (from, to) = (parts[j - 1].1.min(parts[j].1), parts[j - 1].1.max(parts[j].1));
+        let q = (from..=to).min_by(|&a, &b| total(a).total_cmp(&total(b))).unwrap();
+        parts[j - 1] = (range, q);
+        parts.remove(j);
+    }
+    for (range, q) in parts {
+        path[range].fill(q);
+    }
+    keep_order(&mut path);
 
     let mut shifts = vec![0.0; cues.len()];
     let mut segments = Vec::new();
@@ -305,4 +333,49 @@ pub fn as_cues(words: &[Word]) -> Vec<Cue> {
             text: l.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line every five seconds, each measured at `offset` give or take 0.15 s.
+    fn fitted(lines: usize, offset: impl Fn(usize) -> f64) -> Fix {
+        let cues: Vec<Cue> = (0..lines as i64)
+            .map(|i| Cue {
+                start: 20_000 + i * 5000,
+                end: 22_000 + i * 5000,
+                extra: String::new(),
+                text: String::new(),
+            })
+            .collect();
+        let measured: Vec<_> = (0..lines).map(|i| Some(offset(i) + [0.0, 0.15, -0.1, 0.05, -0.15][i % 5])).collect();
+        fix(&cues, &measured).unwrap()
+    }
+
+    fn expect(f: Fix, offsets: &[f64]) {
+        assert_eq!(f.segments.len(), offsets.len(), "{:?}", f.segments);
+        assert!(f.segments.iter().zip(offsets).all(|(s, o)| (s.1 - o).abs() < 0.11), "{:?}", f.segments);
+    }
+
+    #[test]
+    fn small_cuts_are_ignored() {
+        expect(fitted(300, |i| if i < 250 { 0.0 } else { -0.3 }), &[0.0]);
+        expect(fitted(300, |i| [2.0, 2.3, 1.9][i / 100]), &[2.0]);
+        // next to a real one as well
+        expect(fitted(300, |i| [0.0, 5.0, 5.3][(i / 50).min(2)]), &[0.0, 5.3]);
+    }
+
+    #[test]
+    fn real_cuts_are_kept() {
+        expect(fitted(300, |i| if i < 250 { 0.0 } else { -0.5 }), &[0.0, -0.5]);
+        expect(fitted(300, |i| [1.0, -1.0, 8.0][i / 100]), &[1.0, -1.0, 8.0]);
+    }
+
+    #[test]
+    fn drift_is_followed_in_steps() {
+        let f = fitted(600, |i| i as f64 / 200.0);
+        assert!(f.err <= 0.2, "{} s off, {:?}", f.err, f.segments);
+        assert!((0..600).all(|i| (f.shifts[i] - i as f64 / 200.0).abs() < 0.5), "{:?}", f.segments);
+    }
 }
