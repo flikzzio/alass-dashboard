@@ -26,12 +26,18 @@ pub struct Head {
     pub language: String,
 }
 
-/// Runs the transcriber on a video and returns the cache file's contents.
-pub fn transcribe(ctx: &Ctx, video: &Path, media: &Media, speech: &SpeechModel) -> Result<String> {
+/// Runs the transcriber on a video and returns the cache file's contents. The English subtitle track can be saved at the
+/// same time.
+pub fn transcribe(
+    ctx: &Ctx,
+    video: &Path,
+    media: &Media,
+    speech: &SpeechModel,
+    english: Option<&Path>,
+) -> Result<String> {
     let model = models::ensure(ctx, speech)?;
     ctx.note(STARTED);
-    let mut decode = media::decode_audio(ctx, video, media, 16_000, None)?;
-    decode.args(["-f", "s16le", "-"]);
+    let decode = media::decode_audio(ctx, video, media, 16_000, None, english)?;
     let mut decoder = Running::start(ctx, decode, media::DECODE_LIMIT)?;
     let mut cmd = Command::new(&ctx.tools.transcriber);
     cmd.arg("--model").arg(&model).arg("--vad").arg(&ctx.tools.vad_model);
@@ -66,7 +72,7 @@ pub fn transcribe(ctx: &Ctx, video: &Path, media: &Media, speech: &SpeechModel) 
     }
     // the transcriber first: when it dies, ffmpeg only fails because nobody reads its output any more
     run.finish()?;
-    decoder.finish().context("could not read the audio")?;
+    decoder.finish().context(media::Unreadable)?;
     let seconds = seconds.context("the transcriber stopped early")?;
     if let Some(d) = media.duration.filter(|d| seconds + media.delay.max(0.0) < MIN_AUDIO * d) {
         bail!("only {seconds:.0} s of audio in a {d:.0} s video, the file is incomplete or damaged");

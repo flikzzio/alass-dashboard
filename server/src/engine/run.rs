@@ -22,6 +22,8 @@ pub struct Ctx<'a> {
     pub models: &'a Path,
     pub cache: &'a Path,
     pub tmp: &'a Path,
+    /// When this sync was asked for, in seconds since 1970.
+    pub asked: i64,
     pub cancel: Arc<AtomicBool>,
     pub note: &'a (dyn Fn(String) + Sync),
     pub progress: &'a (dyn Fn(f64) + Sync),

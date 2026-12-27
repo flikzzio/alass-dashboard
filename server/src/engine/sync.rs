@@ -14,21 +14,26 @@
 use super::{
     alass, media,
     media::Media,
+    models::NoModel,
     run::{Cancelled, Ctx},
     speech::{Detector, Speech},
     transcribe,
     words::{self, Fix, Word, median, round2},
 };
 use crate::{
+    config::SpeechModel,
+    db::now,
     files,
     srt::{self, Cue},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -261,12 +266,10 @@ impl Job<'_> {
         let text = match (cached, self.ctx.speech) {
             (Some(text), _) => text,
             (None, None) => return Ok(None),
-            (None, Some(model)) => match transcribe::transcribe(self.ctx, self.video, &self.media, model) {
-                Ok(text) => {
-                    self.cache.write(&file, text.as_bytes());
-                    text
-                }
-                Err(e) if e.is::<Cancelled>() => return Err(e),
+            (None, Some(model)) => match self.transcribe(&file, model) {
+                Ok(text) => text,
+                // the weaker method isn't the answer to a model that may be there in an hour
+                Err(e) if e.is::<Cancelled>() || e.is::<NoModel>() => return Err(e),
                 Err(e) => {
                     self.ctx.note(format!("No transcript: {e:#}"));
                     return Ok(None);
@@ -274,6 +277,47 @@ impl Job<'_> {
             },
         };
         Ok(transcribe::read(&text).map(|(head, words)| (head.language, words)))
+    }
+
+    /// Makes the transcript, unless that has failed for another subtitle since this one was asked for: a try takes minutes.
+    fn transcribe(&self, file: &str, model: &SpeechModel) -> Result<String> {
+        static FAILED: Mutex<BTreeMap<PathBuf, (i64, String)>> = Mutex::new(BTreeMap::new());
+        let path = self.cache.path(file);
+        let failed = FAILED.lock().unwrap().get(&path).cloned();
+        if let Some((at, why)) = failed
+            && at >= self.ctx.asked.max(self.cache.video_changed / 1000)
+        {
+            bail!("it has just failed for another subtitle ({why})");
+        }
+        let text = self.read_audio(|track| transcribe::transcribe(self.ctx, self.video, &self.media, model, track));
+        match &text {
+            Ok(text) => self.cache.write(file, text.as_bytes()),
+            Err(e) if e.is::<Cancelled>() || e.is::<NoModel>() => {}
+            Err(e) => drop(FAILED.lock().unwrap().insert(path, (now(), format!("{e:#}")))),
+        }
+        text
+    }
+
+    /// Reads the audio, and saves the English track on the way if that hasn't been done yet, as going through a large
+    /// video twice takes minutes. `read` gets the file for the track.
+    fn read_audio<T>(&self, read: impl Fn(Option<&Path>) -> Result<T>) -> Result<T> {
+        if self.media.english_track.is_none() || self.cache.read("track.srt").is_some() {
+            return read(None);
+        }
+        let track = self.ctx.tmp.join("track.srt");
+        match read(Some(&track)) {
+            Ok(done) => {
+                self.cache.write("track.srt", &fs::read(&track)?);
+                Ok(done)
+            }
+            Err(e) if e.is::<media::Unreadable>() && !e.is::<Cancelled>() => {
+                let done = read(None)?;
+                // so it was the track that ffmpeg could not read
+                self.cache.write("track.srt", b"");
+                Ok(done)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Matches a subtitle in the spoken language, as it is and after alass has guessed the frame rate. Accepted when
@@ -453,17 +497,22 @@ impl Job<'_> {
 
     fn speech(&self) -> Result<Speech> {
         let file = self.of_audio("speech");
-        if let Some(s) = self.cache.read(&file).and_then(|b| Speech::from_bytes(&b)) {
-            return Ok(s);
-        }
-        self.ctx.note("Finding where speech is heard");
-        let mut detector = Detector::strict();
-        self.listen(&mut detector, Some("aresample=async=1"))?;
-        let speech = Speech::new(detector.steps.into_iter());
+        let speech = match self.cache.read(&file).and_then(|b| Speech::from_bytes(&b)) {
+            Some(known) => known,
+            None => {
+                self.ctx.note("Finding where speech is heard");
+                let heard = self.read_audio(|track| {
+                    let mut detector = Detector::strict();
+                    self.listen(&mut detector, Some("aresample=async=1"), track)?;
+                    Ok(Speech::new(detector.steps.into_iter()))
+                })?;
+                self.cache.write(&file, &heard.to_bytes());
+                heard
+            }
+        };
         if !speech.has_speech() {
             return Err(Skip("no speech was found in the audio").into());
         }
-        self.cache.write(&file, &speech.to_bytes());
         Ok(speech)
     }
 
@@ -472,13 +521,13 @@ impl Job<'_> {
     fn speech_spans(&self) -> Result<Vec<Cue>> {
         self.ctx.note("Aligning section by section with the audio");
         let mut detector = Detector::lenient();
-        self.listen(&mut detector, None)?;
+        self.listen(&mut detector, None, None)?;
         Ok(detector.spans())
     }
 
-    fn listen(&self, detector: &mut Detector, filter: Option<&str>) -> Result<()> {
+    fn listen(&self, detector: &mut Detector, filter: Option<&str>, english: Option<&Path>) -> Result<()> {
         let rate = detector.sample_rate();
-        let cmd = media::decode_audio(self.ctx, self.video, &self.media, rate, filter)?;
+        let cmd = media::decode_audio(self.ctx, self.video, &self.media, rate, filter, english)?;
         let mut told = 0.0;
         media::samples(self.ctx, cmd, rate, |pcm, at| {
             detector.feed(pcm);
@@ -489,7 +538,7 @@ impl Job<'_> {
                 (self.ctx.progress)((at / d).clamp(0.0, 1.0));
             }
         })
-        .context("could not read the audio")?;
+        .context(media::Unreadable)?;
         Ok(())
     }
 
@@ -695,6 +744,7 @@ mod tests {
             models: dir.path(),
             cache: dir.path(),
             tmp: dir.path(),
+            asked: 0,
             cancel: Default::default(),
             note: &|_| {},
             progress: &|_| {},

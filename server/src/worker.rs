@@ -5,6 +5,7 @@ use crate::{
     bazarr::{Bazarr, Item, Language},
     catalog, db,
     engine::{
+        models::NoModel,
         run::{Cancelled, Ctx},
         sync::{self, Skip, Status},
     },
@@ -31,6 +32,8 @@ use std::{
 const SETTLED: i64 = 60;
 /// Copying a large file can take an hour. After this the subtitle is left as it is.
 const PATIENCE: i64 = 90 * 60;
+/// How long a sync waits for a speech model that can't be downloaded.
+const MODEL_LIMIT: i64 = 86400;
 /// How long Bazarr gets to come up with another subtitle.
 const SEARCH_LIMIT: i64 = 20 * 60;
 /// How long it may go without a proper answer meanwhile, such as during a restart.
@@ -149,6 +152,7 @@ fn sync_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
         models: &app.folder("models"),
         cache: &app.folder("cache"),
         tmp: tmp.path(),
+        asked: task.created,
         cancel: live.cancel.clone(),
         note: &|line| queue::note(app, task, live, line),
         progress: &|share| queue::progress(app, task, live, share),
@@ -160,7 +164,13 @@ fn sync_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
             let why = e.to_string();
             return skip(app, task, stamp, &format!("{}{}", why[..1].to_uppercase(), &why[1..]));
         }
-        Err(e) => {
+        Err(mut e) => {
+            if e.is::<NoModel>() {
+                if let Some(at) = wait_for_model(app, task)? {
+                    return Ok(Outcome::Later(at, format!("Waiting: {e:#}")));
+                }
+                e = anyhow!("{e:#}. To sync without it, set SPEECH_MODEL to off");
+            }
             save(
                 app,
                 task,
@@ -232,6 +242,18 @@ fn still_changing(video: &Path) -> Result<Option<i64>> {
         }
     }
     Ok(None)
+}
+
+/// When a sync that has no speech model can look for it again. After a day it is given up.
+fn wait_for_model(app: &App, task: &Task) -> Result<Option<i64>> {
+    let now = db::now();
+    let since = task.data["no_model"].as_i64().unwrap_or(now);
+    if now - since > MODEL_LIMIT {
+        return Ok(None);
+    }
+    let c = app.db.get();
+    c.execute("UPDATE tasks SET data = json_set(data, '$.no_model', ?) WHERE id = ?", [since, task.id])?;
+    Ok(Some(now + (now - since).clamp(5 * 60, 3 * 3600)))
 }
 
 fn remember_video(app: &App, video: &Path) -> Result<()> {

@@ -20,6 +20,7 @@ fn main() -> anyhow::Result<()> {
         models: &config.config_dir.join("models"),
         cache: &config.config_dir.join("cache"),
         tmp: tmp.path(),
+        asked: 0,
         cancel: Default::default(),
         note: &|line| eprintln!("{line}"),
         progress: &|p| eprintln!("{:.0}%", p * 100.0),

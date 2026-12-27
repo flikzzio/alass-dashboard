@@ -3,7 +3,7 @@
 use super::run::{Ctx, Running, output};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
-use std::{io::Read, path::Path, process::Command, process::Stdio, time::Duration};
+use std::{fmt, io::Read, path::Path, process::Command, process::Stdio, time::Duration};
 
 const PROBE_LIMIT: Duration = Duration::from_secs(300);
 pub const DECODE_LIMIT: Duration = Duration::from_secs(4 * 3600);
@@ -97,22 +97,43 @@ fn read_probe(p: Probe) -> Media {
     }
 }
 
-/// Decodes the chosen audio track to mono 16-bit samples on the tool's output.
-pub fn decode_audio(ctx: &Ctx, video: &Path, media: &Media, rate: u32, filter: Option<&str>) -> Result<Command> {
+/// ffmpeg could not get through the audio.
+#[derive(Debug)]
+pub struct Unreadable;
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("could not read the audio")
+    }
+}
+
+/// Decodes the chosen audio track to mono 16-bit samples on the tool's output. The English subtitle track can be saved
+/// at the same time.
+pub fn decode_audio(
+    ctx: &Ctx,
+    video: &Path,
+    media: &Media,
+    rate: u32,
+    filter: Option<&str>,
+    english: Option<&Path>,
+) -> Result<Command> {
     let track = media.audio.ok_or_else(|| anyhow!("the video has no audio"))?;
     let mut cmd = Command::new(&ctx.tools.ffmpeg);
-    cmd.args(["-nostdin", "-v", "error", "-i"]).arg(video);
+    cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(video);
     cmd.args(["-map", &format!("0:{track}"), "-vn", "-sn", "-dn", "-ac", "1", "-ar", &rate.to_string()]);
     if let Some(f) = filter {
         cmd.args(["-af", f]);
+    }
+    cmd.args(["-f", "s16le", "-"]);
+    if let (Some(track), Some(to)) = (media.english_track, english) {
+        save_track(&mut cmd, track, to);
     }
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
 
 /// Feeds the decoded samples to `each`, a buffer at a time, and returns how many seconds there were.
-pub fn samples(ctx: &Ctx, mut cmd: Command, rate: u32, mut each: impl FnMut(&[i16], f64)) -> Result<f64> {
-    cmd.args(["-f", "s16le", "-"]);
+pub fn samples(ctx: &Ctx, cmd: Command, rate: u32, mut each: impl FnMut(&[i16], f64)) -> Result<f64> {
     let mut run = Running::start(ctx, cmd, DECODE_LIMIT)?;
     let mut out = run.stdout.take().context("ffmpeg has no output")?;
     let mut buf = vec![0u8; 1 << 17];
@@ -138,8 +159,12 @@ pub fn samples(ctx: &Ctx, mut cmd: Command, rate: u32, mut each: impl FnMut(&[i1
 pub fn extract_track(ctx: &Ctx, video: &Path, track: u32, to: &Path) -> Result<()> {
     let mut cmd = Command::new(&ctx.tools.ffmpeg);
     cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(video);
-    cmd.args(["-map", &format!("0:{track}"), "-c:s", "srt"]).arg(to);
+    save_track(&mut cmd, track, to);
     output(ctx, cmd, DECODE_LIMIT).map(drop)
+}
+
+fn save_track(cmd: &mut Command, track: u32, to: &Path) {
+    cmd.args(["-map", &format!("0:{track}"), "-c:s", "srt"]).arg(to);
 }
 
 /// ISO 639-2 language tags, as found in video files, to the two-letter codes used in subtitle names.
