@@ -2,8 +2,11 @@
 
 use alass_dashboard::{
     app::App,
+    bazarr::Item,
+    catalog,
     config::{Config, Tools},
     files::Kept,
+    library,
     queue::{self, Added, End, NewJob, NewTask, Scope},
     worker,
 };
@@ -76,6 +79,13 @@ impl Place {
                 .unwrap();
         }
         place
+    }
+
+    /// Connects the first library with the Bazarr below.
+    fn connect(&self) {
+        let folders = json!([["/movies", self.dir.path().to_string_lossy()]]).to_string();
+        let c = self.app.db.get();
+        c.execute("UPDATE libraries SET url = ?, folders = ? WHERE id = 1", [bazarr(), folders]).unwrap();
     }
 
     fn file(&self, id: i64) -> PathBuf {
@@ -319,8 +329,7 @@ fn bazarr() -> String {
 #[test]
 fn catching_up_brings_nothing_back() {
     let p = Place::new();
-    let folders = json!([["/movies", p.dir.path().to_string_lossy()]]).to_string();
-    p.app.db.get().execute("UPDATE libraries SET url = ?, folders = ? WHERE id = 1", [bazarr(), folders]).unwrap();
+    p.connect();
     let downloaded = |seconds_ago: u64| {
         let file = fs::File::options().write(true).open(p.file(1)).unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(seconds_ago)).unwrap();
@@ -377,4 +386,34 @@ fn waiting_in_the_queue_is_not_waiting_for_the_video() {
     p.app.queue.wake();
     wait("the last look at the video", || is("skipped", "after 90 minutes"));
     p.app.queue.stop(Duration::from_secs(5));
+}
+
+#[test]
+fn subtitles_that_are_gone_are_forgotten() {
+    let p = Place::new();
+    p.connect();
+    p.set("INSERT INTO results (subtitle_id, at, status, message) VALUES (2, 0, 'synced', '')");
+    let l = library::get(&p.app.db, 1).unwrap().unwrap();
+    let ways: [(&str, &dyn Fn()); 3] = [
+        ("a refresh", &|| {
+            catalog::refresh(&p.app, 1, true);
+            wait("the refresh", || p.app.refreshing.lock().unwrap().is_empty());
+        }),
+        ("opening the film", &|| drop(catalog::detail(&p.app, &l, "movies", 1).unwrap())),
+        ("a new download", &|| drop(catalog::reload(&p.app, &l, Item::Movies { movie: 1 }).unwrap())),
+    ];
+    for (way, read) in ways {
+        p.set(
+            "INSERT OR IGNORE INTO subtitles (id, library_id, path, video, name, language, flag, listed)
+                 VALUES (3, 1, 'gone', '', '', '', '', 1)",
+        );
+        p.set("UPDATE subtitles SET kind = 'movies', title_id = 1, listed = 1 WHERE id <= 3");
+        read();
+        let c = p.app.db.get();
+        let mut q = c.prepare("SELECT id, listed FROM subtitles WHERE id <= 3 ORDER BY id").unwrap();
+        let left: Vec<(i64, bool)> =
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        // Bazarr lists the first, and the second has a result
+        assert_eq!(left, [(1, true), (2, false)], "{way}");
+    }
 }

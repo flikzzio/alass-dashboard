@@ -158,7 +158,8 @@ fn drop_gone(tx: &Transaction, library: i64, kind: &str, ids: impl Iterator<Item
     forget_unused(tx, library)
 }
 
-/// Subtitles that are gone stay only if there is something to tell about them.
+/// Subtitles that are gone stay only if there is something to tell about them. This looks through the whole library, so
+/// do it once at the end and not for every title.
 fn forget_unused(tx: &Transaction, library: i64) -> Result<()> {
     tx.execute(
         "DELETE FROM subtitles WHERE library_id = ? AND listed = 0
@@ -178,7 +179,7 @@ fn put_episodes(tx: &Transaction, l: &Library, series: i64, episodes: &[Episode]
         let place = Place { kind: "series", title: series, episode: Some((e.id, e.season, e.episode)), name: &e.title };
         put_subtitles(tx, l, &place, &e.path, &e.subtitles)?;
     }
-    forget_unused(tx, l.id)
+    Ok(())
 }
 
 fn put_movie(tx: &Transaction, l: &Library, m: &Movie) -> Result<()> {
@@ -190,8 +191,7 @@ fn put_movie(tx: &Transaction, l: &Library, m: &Movie) -> Result<()> {
         params![l.id, m.id],
     )?;
     let place = Place { kind: "movies", title: m.id, episode: None, name: &m.title };
-    put_subtitles(tx, l, &place, &m.path, &m.subtitles)?;
-    forget_unused(tx, l.id)
+    put_subtitles(tx, l, &place, &m.path, &m.subtitles)
 }
 
 struct Place<'a> {
@@ -325,6 +325,7 @@ pub fn detail(app: &App, l: &Library, kind: &str, id: i64) -> Result<Value> {
             let mut c = app.db.get();
             let tx = c.transaction()?;
             put_episodes(&tx, l, id, &episodes)?;
+            forget_unused(&tx, l.id)?;
             tx.commit()?;
             Ok(episodes
                 .into_iter()
@@ -338,6 +339,7 @@ pub fn detail(app: &App, l: &Library, kind: &str, id: i64) -> Result<Value> {
             for m in &movies {
                 put_movie(&tx, l, m)?;
             }
+            forget_unused(&tx, l.id)?;
             tx.commit()?;
             Ok(movies.into_iter().map(|m| entry(None, m.title, m.missing, &m.subtitles)).collect())
         })
@@ -465,6 +467,7 @@ pub fn reload(app: &App, l: &Library, item: Item) -> Result<Vec<(String, &'stati
                 let mut c = app.db.get();
                 let tx = c.transaction()?;
                 put_movie(&tx, l, &m)?;
+                forget_unused(&tx, l.id)?;
                 tx.commit()?;
             }
         }
