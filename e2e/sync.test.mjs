@@ -1,5 +1,5 @@
 // Getting in, setting up a library and syncing its subtitles. How to run it is in setup.mjs.
-import { test, before, after } from "node:test";
+import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -21,6 +21,7 @@ before(() => home.start(
   "-e", `PUID=${process.getuid()}`, "-e", `PGID=${process.getgid()}`,
 ));
 after(() => home.stop());
+afterEach(home.explain);
 
 test("strangers are kept out", async () => {
   const bare = async (path, init) => { const r = await fetch(`${home.url}/api${path}`, init); await r.text(); return r.status; };

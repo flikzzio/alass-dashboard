@@ -1,7 +1,7 @@
 // Replacing subtitles through Bazarr. How to run it is in setup.mjs. The server stays root here, but without most of what
 // root may do, and with a folder in /config that it can't change. It transcribes with one thread, as those of two
 // transcribers would be in each other's way if there were more of them than processor cores.
-import { test, before, after } from "node:test";
+import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -26,6 +26,7 @@ before(async () => {
   await home.addHome();
 });
 after(() => { loft?.close(); home.stop(); });
+afterEach(home.explain);
 
 /** Lets Bazarr find this subtitle, which only counts as a download of its own then. */
 function download(name, item) {

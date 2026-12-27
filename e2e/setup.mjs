@@ -101,6 +101,8 @@ export class Dashboard {
   /** What the next search in Bazarr turns up, and how long it takes. */
   found = null;
   delay = () => 0;
+  /** The last job that has been told about. */
+  explained = 0;
 
   constructor(name, port) {
     this.url = process.env.URL ?? `http://127.0.0.1:${port}`;
@@ -128,6 +130,19 @@ export class Dashboard {
     this.cookie = res.headers.get("set-cookie").split(";")[0];
     this.csrf = (await res.json()).csrf;
   }
+
+  /** Tells what the tasks did since the last failed test, as nothing is left of the container later. For afterEach. */
+  explain = async ({ passed }) => {
+    if (passed) return;
+    const { jobs } = await this.ok("GET", "/jobs?limit=100");
+    for (const { id } of jobs.filter((j) => j.id > this.explained).reverse()) {
+      this.explained = id;
+      for (const t of (await this.ok("GET", `/jobs/${id}`)).tasks) {
+        console.log([`${t.label} [${t.language}]: ${t.action} ${t.state}, ${t.message}`, ...await this.ok("GET", `/tasks/${t.id}/log`)].join("\n  "));
+      }
+    }
+    if (this.container) console.log(docker("exec", this.container, "sh", "-c", "head -n 15 /config/cache/*.words 2>&1 || true"));
+  };
 
   stop() {
     this.bazarr?.close();
