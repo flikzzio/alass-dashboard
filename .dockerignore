@@ -1,6 +1,7 @@
 *
 !LICENSE
 !THIRD-PARTY.md
+!licenses.sh
 !server/Cargo.toml
 !server/Cargo.lock
 !server/src

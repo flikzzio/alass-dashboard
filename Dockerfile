@@ -41,6 +41,8 @@ FROM rust:${RUST}-alpine${ALPINE} AS alass
 RUN apk add --no-cache musl-dev
 RUN cargo install alass-cli --version 2.0.0 --locked --root /out --config profile.release.strip=true \
  && mkdir /out/licenses
+COPY licenses.sh /
+RUN /licenses.sh "$(echo "$CARGO_HOME"/registry/src/*/alass-cli-2.0.0/Cargo.toml)" > /out/licenses/alass-crates.txt
 ADD --chmod=644 --checksum=sha256:8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903 \
     https://raw.githubusercontent.com/kaegi/alass/c438ff6344b24319e6804ed42cceb606d63961ea/LICENSE /out/licenses/alass.txt
 
@@ -62,6 +64,9 @@ RUN cmake -S /src -B /build -G Ninja -DWHISPER_SOURCE=/whisper -DCMAKE_BUILD_TYP
 ADD --chmod=644 --checksum=sha256:2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987 \
     https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin \
     /out/models/silero-vad.bin
+ADD --chmod=644 --checksum=sha256:2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b \
+    https://raw.githubusercontent.com/snakers4/silero-vad/be95df9152c0d7618fa1edfeb296fc3dae32376f/LICENSE \
+    /out/licenses/silero-vad.txt
 
 # ---- the server ----
 FROM rust:${RUST}-alpine${ALPINE} AS server
@@ -70,8 +75,18 @@ WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./
 # the dependencies alone first, so that they stay cached until the lock file changes
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs && cargo build --release --locked
+COPY licenses.sh /
+RUN mkdir -p /out/licenses && /licenses.sh Cargo.toml > /out/licenses/server-crates.txt
 COPY server/src/ src/
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked
+
+# ---- the source of alass and ffmpeg, which their licences ask for: docker build --target source -o source . ----
+FROM alass AS alass-source
+RUN cp -r "$CARGO_HOME"/registry/src/*/alass-cli-2.0.0 / && cd /alass-cli-2.0.0 && mkdir .cargo \
+ && cargo vendor --locked > .cargo/config.toml && tar -C / -czf /alass-cli-2.0.0-source.tar.gz alass-cli-2.0.0
+FROM scratch AS source
+COPY --from=alass-source /alass-cli-2.0.0-source.tar.gz /
+COPY --from=ffmpeg /src/ffmpeg.tar.xz /ffmpeg-9.0.3.tar.xz
 
 # ---- everything together ----
 FROM alpine:${ALPINE}
@@ -81,6 +96,7 @@ COPY --from=web /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=ffmpeg /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=alass /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=transcriber /out/licenses/ /usr/share/licenses/alass-dashboard/
+COPY --from=server /out/licenses/ /usr/share/licenses/alass-dashboard/
 COPY --from=ffmpeg /out/bin/ffmpeg /out/bin/ffprobe /usr/local/bin/
 COPY --from=alass /out/bin/alass-cli /usr/local/bin/alass
 COPY --from=transcriber /out/models/ /app/models/
@@ -94,3 +110,10 @@ EXPOSE 8899
 HEALTHCHECK --interval=1m --timeout=5s --start-period=30s --start-interval=2s CMD ["alass-dashboard", "health"]
 # starts as root to hand /config over to PUID:PGID, then runs as that user
 CMD ["alass-dashboard"]
+
+ARG VERSION=
+LABEL org.opencontainers.image.title="alass-dashboard" \
+      org.opencontainers.image.description="Re-times Bazarr subtitles to the speech in the video, with a web dashboard" \
+      org.opencontainers.image.source="https://github.com/flikzzio/alass-dashboard" \
+      org.opencontainers.image.licenses="MIT AND GPL-3.0-only AND LGPL-2.1-or-later" \
+      org.opencontainers.image.version="$VERSION"
