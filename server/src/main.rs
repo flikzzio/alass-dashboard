@@ -93,7 +93,7 @@ fn housekeeping(app: &App) {
 
 /// For the container's health check.
 fn health() -> Result<()> {
-    let port = std::env::var("PORT").unwrap_or_else(|_| "8899".into());
+    let port = alass_dashboard::config::var("PORT").unwrap_or_else(|| "8899".into());
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(4))).build().into();
     agent.get(format!("http://127.0.0.1:{port}/healthz")).call().context("not healthy")?;
     Ok(())

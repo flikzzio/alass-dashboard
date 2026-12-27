@@ -1,15 +1,16 @@
 //! Runs the server as the user the media belongs to, so that no files owned by root appear next to it.
 
+use crate::config::var;
 use anyhow::{Context, Result, bail};
 use std::{
-    env, fs, io,
+    fs, io,
     os::unix::fs::{MetadataExt, chown},
     path::Path,
 };
 
 fn id(name: &str) -> Result<u32> {
-    match env::var(name).ok().filter(|v| !v.trim().is_empty()) {
-        Some(v) => v.trim().parse().with_context(|| format!("{name} must be a number, not \"{v}\"")),
+    match var(name) {
+        Some(v) => v.parse().with_context(|| format!("{name} must be a number, not \"{v}\"")),
         None => Ok(1000),
     }
 }
@@ -17,8 +18,8 @@ fn id(name: &str) -> Result<u32> {
 /// Switches from root to PUID and PGID, after handing them the config folder. Does nothing when the container was
 /// started as another user already.
 pub fn drop_root(config: &Path) -> Result<()> {
-    if let Ok(mask) = env::var("UMASK") {
-        let mask = u32::from_str_radix(mask.trim(), 8).context("UMASK must be an octal number such as 022")?;
+    if let Some(mask) = var("UMASK") {
+        let mask = u32::from_str_radix(&mask, 8).context("UMASK must be an octal number such as 022")?;
         unsafe { libc::umask(mask as libc::mode_t) };
     }
     if unsafe { libc::geteuid() } != 0 {

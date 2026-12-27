@@ -35,7 +35,8 @@ pub struct Login {
     pub password: String,
 }
 
-fn var(name: &str) -> Option<String> {
+/// A setting that is there but empty counts as not set. Unraid passes on every field, filled in or not.
+pub fn var(name: &str) -> Option<String> {
     env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
