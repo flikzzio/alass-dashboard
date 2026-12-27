@@ -22,6 +22,7 @@ fn serve() -> Result<()> {
     let address = SocketAddr::from(([0, 0, 0, 0], config.port));
     let app = App::new(config)?;
     queue::recover(&app)?;
+    worker::put_back_missing(&app)?;
     worker::start(&app);
     {
         let app = app.clone();
@@ -71,6 +72,9 @@ fn housekeeping(app: &App) {
     let mut since_clean_up = day;
     thread::sleep(Duration::from_secs(60));
     loop {
+        if let Err(e) = worker::put_back_missing(app) {
+            eprintln!("looking for missing subtitles failed: {e:#}");
+        }
         if since_clean_up >= day {
             since_clean_up = Duration::ZERO;
             if let Err(e) = worker::clean_up(app) {

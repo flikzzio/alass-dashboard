@@ -2,21 +2,22 @@
 
 use crate::{
     app::App,
-    bazarr::{Bazarr, Download, Item},
+    bazarr::{Bazarr, Item},
     catalog, db,
     engine::{
         run::{Cancelled, Ctx},
         sync::{self, Skip, Status},
     },
-    files::{self, Stamp},
+    files::{self, Kept, Stamp},
     library::{self, Library},
     queue::{self, End, Live, NewTask, Task},
     srt,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -285,104 +286,297 @@ pub fn restore(app: &App, result: i64) -> Result<()> {
 
 // ---- fetching ----
 
-/// Gets another subtitle from Bazarr in place of one, or a missing one. The old file is put back if none turns up.
-fn fetch_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
-    let l = library::get(&app.db, task.library)?.context("the library is gone")?;
-    let b = Bazarr::of(&l);
-    let item: Item = serde_json::from_value(task.data["item"].clone()).context("the task is incomplete")?;
-    let (hi, forced) = (task.data["hi"] == true, task.data["forced"] == true);
-    let note = |line: &str| queue::note(app, task, live, line.to_owned());
-    let old = if task.action == "replace" { Some(row(app, task)?.path) } else { None };
-    let folder = app.folder("backups");
+/// The subtitle that a replacement is about. It stays where it is until there is another one.
+struct Old {
+    path: PathBuf,
+    /// None if the file was missing already.
+    kept: Option<Kept>,
+    /// An earlier try was cut off, so another subtitle may have arrived by now.
+    resumed: bool,
+    /// The files around it. One of them may be synced meanwhile, which doesn't make it a new download.
+    around: HashSet<PathBuf>,
+}
 
-    // the name of the backup is saved before Bazarr touches anything, so a restart can still put the file back
-    let mut backup = task.data["backup"].as_str().map(str::to_owned);
-    if let (Some(path), None) = (&old, &backup)
-        && path.is_file()
-    {
-        let name = files::back_up(path, &folder).context("could not back up the subtitle")?;
-        let mut data = task.data.clone();
-        data["backup"] = name.as_str().into();
-        app.db.get().execute("UPDATE tasks SET data = ? WHERE id = ?", params![data.to_string(), task.id])?;
-        backup = Some(name);
-    }
-    let before = backup.as_ref().and_then(|b| fs::read(folder.join(b)).ok()).map(|b| texts(&b));
-
-    let since = task.started * 1000 - 2000;
-    let found = (|| -> Result<Option<PathBuf>> {
-        let known = match &old {
-            Some(path) => {
-                let remote = l.to_remote(&path.to_string_lossy());
-                b.history(item)?.into_iter().find(|h| {
-                    h.subtitles_path.as_deref() == Some(&remote)
-                        && h.provider.is_some()
-                        && h.subs_id.is_some()
-                        && !h.blacklisted
-                })
-            }
-            None => None,
-        };
-        match (&old, known) {
-            (Some(path), Some(Download { provider: Some(provider), subs_id: Some(subs_id), .. })) => {
-                note(&format!("Banning the current subtitle from {provider} and looking for another one"));
-                b.blacklist(item, &provider, &subs_id, &task.language, &l.to_remote(&path.to_string_lossy()))?;
-            }
-            _ => {
-                note("Asking Bazarr for the best subtitle");
-                b.search(item, &task.language, hi, forced)?;
-            }
+impl Old {
+    /// Backs the file up. What it takes to put it back is saved before Bazarr touches anything, so that even a crash
+    /// can't lose it.
+    fn of(app: &App, task: &Task) -> Result<Self> {
+        let path = row(app, task)?.path;
+        let folder = app.folder("backups");
+        let files = path.parent().and_then(|dir| fs::read_dir(dir).ok());
+        let around = files.into_iter().flatten().flatten().map(|e| e.path()).collect();
+        if let Some(kept) = kept_in(&task.data) {
+            kept.put_back(&path, &folder).context("could not put the old subtitle back")?;
+            return Ok(Old { path, kept: Some(kept), resumed: true, around });
         }
+        if !path.is_file() {
+            return Ok(Old { path, kept: None, resumed: false, around });
+        }
+        let kept = Kept::of(&path, &folder).context("could not back up the subtitle")?;
+        app.db.get().execute(
+            "UPDATE tasks SET data = json_patch(data, ?) WHERE id = ?",
+            params![serde_json::to_string(&kept)?, task.id],
+        )?;
+        Ok(Old { path, kept: Some(kept), resumed: false, around })
+    }
+
+    /// Whether the file is another one by now. A new date alone doesn't count: the old file may have been put back.
+    fn changed(&self, folder: &Path) -> bool {
+        let (Some(kept), Ok(now)) = (&self.kept, files::stamp(&self.path)) else { return self.path.is_file() };
+        now != kept.stamp && now.size > 0 && fs::read(&self.path).ok() != fs::read(folder.join(&kept.backup)).ok()
+    }
+}
+
+fn kept_in(data: &Value) -> Option<Kept> {
+    serde_json::from_value(data.clone()).ok()
+}
+
+/// Once a replacement has ended with a file in place, its old file must not come back by itself any more.
+fn forget_kept(app: &App, task: i64) -> Result<()> {
+    app.db.get().execute(
+        "UPDATE tasks SET data = json_remove(data, '$.backup', '$.size', '$.modified', '$.mode') WHERE id = ?",
+        [task],
+    )?;
+    Ok(())
+}
+
+/// Puts back every subtitle that a replacement has left missing, such as after a crash.
+pub fn put_back_missing(app: &App) -> Result<()> {
+    let kept: Vec<(i64, bool, PathBuf, Kept)> = {
+        let c = app.db.get();
+        let mut q = c.prepare(
+            "SELECT t.id, t.state IN ('queued', 'running'), s.path, t.data FROM tasks t JOIN subtitles s ON s.id = t.subtitle_id
+             WHERE t.action = 'replace' AND json_extract(t.data, '$.backup') IS NOT NULL",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, PathBuf::from(r.get::<_, String>(2)?), r.get::<_, String>(3)?))
+        })?;
+        rows.filter_map(|r| {
+            r.map(|(id, open, path, data)| Some((id, open, path, kept_in(&serde_json::from_str(&data).ok()?)?)))
+                .transpose()
+        })
+        .collect::<Result<_, _>>()?
+    };
+    for (id, open, path, kept) in kept {
+        if app.queue.live(id).is_some() {
+            continue;
+        }
+        match kept.put_back(&path, &app.folder("backups")) {
+            Ok(back) => {
+                if back {
+                    println!("put {} back, its replacement was cut off", path.display());
+                }
+                if !open {
+                    forget_kept(app, id)?;
+                }
+            }
+            Err(e) => eprintln!("could not put {} back, trying again later: {e}", path.display()),
+        }
+    }
+    Ok(())
+}
+
+/// Makes a call that older versions of Bazarr only answer once their search is over. `meanwhile` runs in the meantime
+/// and tells whether a cancelled task may stop waiting.
+fn ask(
+    live: &Live,
+    call: impl FnOnce() -> Result<()> + Send + 'static,
+    mut meanwhile: impl FnMut() -> bool,
+) -> Result<()> {
+    let call = thread::spawn(call);
+    loop {
+        let answered = call.is_finished();
+        let free = meanwhile();
+        if answered {
+            return call.join().unwrap_or_else(|_| Err(anyhow!("an unexpected error stopped it")));
+        }
+        if free && live.cancel.load(Relaxed) {
+            return Err(Cancelled.into());
+        }
+        thread::sleep(Duration::from_millis(if free { 100 } else { 10 }));
+    }
+}
+
+/// A search for one subtitle in Bazarr.
+struct Search<'a> {
+    app: &'a App,
+    task: &'a Task,
+    live: &'a Live,
+    library: &'a Library,
+    item: Item,
+    old: Option<&'a Old>,
+}
+
+impl Search<'_> {
+    fn note(&self, line: &str) {
+        queue::note(self.app, self.task, self.live, line.to_owned());
+    }
+
+    /// Bans the current subtitle, which makes Bazarr delete its file and look for another one. The file is put back the
+    /// moment it is gone. False if Bazarr doesn't know where the subtitle came from.
+    fn ban(&self) -> Result<bool> {
+        let Some(Old { path, kept: Some(kept), .. }) = self.old else { return Ok(false) };
+        let (l, item) = (self.library.clone(), self.item);
+        let remote = l.to_remote(&path.to_string_lossy());
+        let known = Bazarr::of(&l).history(item)?.into_iter().find_map(|h| {
+            let same = h.subtitles_path.as_deref() == Some(&remote) && !h.blacklisted;
+            same.then_some(h.provider.zip(h.subs_id)).flatten()
+        });
+        let Some((provider, id)) = known else { return Ok(false) };
+        files::check_folder(path)
+            .context("nothing was changed, as the old subtitle couldn't be put back in its folder")?;
+        self.note(&format!("Banning the current subtitle from {provider} and looking for another one"));
+        let language = self.task.language.clone();
+        let folder = self.app.folder("backups");
+        let mut gone = false;
+        ask(
+            self.live,
+            move || Bazarr::of(&l).blacklist(item, &provider, &id, &language, &remote),
+            || {
+                gone = gone
+                    || kept.put_back(path, &folder).unwrap_or(false)
+                    || files::stamp(path).is_ok_and(|s| s != kept.stamp);
+                gone
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Asks for the best subtitle that isn't banned. Bazarr does this whether there is a file or not.
+    fn direct(&self) -> Result<()> {
+        let (l, item, language) = (self.library.clone(), self.item, self.task.language.clone());
+        let (hi, forced) = (self.task.data["hi"] == true, self.task.data["forced"] == true);
+        ask(self.live, move || Bazarr::of(&l).search(item, &language, hi, forced), || true)
+    }
+
+    /// The file of a subtitle that has arrived since the task began.
+    fn arrived(&self) -> Result<Option<PathBuf>> {
+        let since = self.task.started * 1000 - 2000;
+        let forced = self.task.data["forced"] == true;
+        let folder = self.app.folder("backups");
+        let mut new: Vec<(i64, PathBuf)> = catalog::reload(self.app, self.library, self.item)?
+            .into_iter()
+            .filter(|(language, flag, _)| *language == self.task.language && (*flag == "forced") == forced)
+            .map(|(.., path)| PathBuf::from(path))
+            .filter(|path| self.old.is_none_or(|old| old.path != *path && !old.around.contains(path)))
+            .filter_map(|p| Some((files::stamp(&p).ok()?.modified, p)))
+            .filter(|(modified, _)| *modified >= since)
+            .collect();
+        if let Some(old) = self.old.filter(|old| old.changed(&folder)) {
+            new.push((files::stamp(&old.path)?.modified, old.path.clone()));
+        }
+        new.sort();
+        Ok(new.pop().map(|(_, path)| path))
+    }
+
+    /// Waits until a subtitle arrives. None if Bazarr's queue stays empty without one.
+    fn wait(&self) -> Result<Option<PathBuf>> {
         let mut quiet = 0;
-        while db::now() - task.started < SEARCH_LIMIT {
+        while db::now() - self.task.started < SEARCH_LIMIT {
             for _ in 0..20 {
-                if live.cancel.load(Relaxed) {
+                if self.live.cancel.load(Relaxed) {
                     return Err(Cancelled.into());
                 }
                 thread::sleep(Duration::from_millis(200));
             }
-            let mut new: Vec<(i64, PathBuf)> = catalog::reload(app, &l, item)?
-                .into_iter()
-                .filter(|(language, ..)| *language == task.language)
-                .map(|(.., path)| PathBuf::from(path))
-                .chain(old.clone())
-                .filter_map(|p| Some((files::stamp(&p).ok()?.modified, p)))
-                .filter(|(modified, _)| *modified >= since)
-                .collect();
-            new.sort();
-            if let Some((_, path)) = new.pop() {
+            if let Some(path) = self.arrived()? {
                 return Ok(Some(path));
             }
             // Bazarr shows a search in its queue a moment after it was asked
-            quiet = if b.busy()? { 0 } else { quiet + 1 };
+            quiet = if Bazarr::of(self.library).busy()? { 0 } else { quiet + 1 };
             if quiet == 3 {
                 return Ok(None);
             }
         }
         bail!("Bazarr was still busy after 20 minutes")
-    })();
+    }
 
-    let mut put_back = "";
-    if let (Some(path), Some(name)) = (&old, &backup)
-        && !path.exists()
-        && !matches!(&found, Ok(Some(_)))
-    {
-        files::replace(path, &fs::read(folder.join(name))?).context("could not put the old subtitle back")?;
-        put_back = ", the old one was put back";
-        if let Err(e) = b.rescan(item) {
-            note(&format!("Bazarr doesn't know yet that the file is back: {e:#}"));
+    fn run(&self) -> Result<Option<PathBuf>> {
+        if self.old.is_some_and(|old| old.resumed)
+            && let Some(path) = self.arrived()?
+        {
+            return Ok(Some(path));
         }
+        if self.ban()? {
+            if let Some(path) = self.wait()? {
+                return Ok(Some(path));
+            }
+            // newer versions notice that the file is back and don't search
+            self.note("Asking Bazarr once more, now directly");
+        } else {
+            self.note("Asking Bazarr for the best subtitle");
+        }
+        self.direct()?;
+        self.wait()
+    }
+
+    /// Leaves the old file as the current one after nothing else was found.
+    fn keep(&self, old: &Old, stopping: bool) -> Result<()> {
+        let Some(kept) = &old.kept else { return Ok(()) };
+        kept.put_back(&old.path, &self.app.folder("backups")).context("could not put the old subtitle back")?;
+        if stopping {
+            return Ok(());
+        }
+        let listed = |found: Vec<(String, &str, String)>| found.iter().any(|(.., p)| Path::new(p) == old.path);
+        let told = catalog::reload(self.app, self.library, self.item)
+            .map(listed)
+            .and_then(|known| if known { Ok(()) } else { Bazarr::of(self.library).rescan(self.item) });
+        if let Err(e) = told {
+            self.note(&format!("Bazarr doesn't know yet that the file is back: {e:#}"));
+        }
+        self.app.db.get().execute("UPDATE subtitles SET listed = 1 WHERE id = ?", [self.task.subtitle])?;
+        forget_kept(self.app, self.task.id)
+    }
+
+    /// Removes the old file after its replacement got another name. Its backup stays.
+    fn retire(&self, old: &Old) -> Result<()> {
+        if old.path.exists() {
+            fs::remove_file(&old.path).context("could not remove the old subtitle")?;
+        }
+        self.app.db.get().execute("UPDATE subtitles SET listed = 0 WHERE id = ?", [self.task.subtitle])?;
+        if let Err(e) = Bazarr::of(self.library).rescan(self.item) {
+            self.note(&format!("Bazarr doesn't know yet that the old file is gone: {e:#}"));
+        }
+        Ok(())
+    }
+}
+
+/// Gets another subtitle from Bazarr in place of one, or a missing one.
+fn fetch_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
+    let l = library::get(&app.db, task.library)?.context("the library is gone")?;
+    let item: Item = serde_json::from_value(task.data["item"].clone()).context("the task is incomplete")?;
+    let old = if task.action == "replace" { Some(Old::of(app, task)?) } else { None };
+    let search = Search { app, task, live, library: &l, item, old: old.as_ref() };
+
+    let mut found = search.run();
+    let stopping = app.queue.stopping();
+    if found.as_ref().is_err_and(|e| e.is::<Cancelled>())
+        && !stopping
+        && let Ok(Some(path)) = search.arrived()
+    {
+        // too late to cancel: the new one is there, so it gets synced as well
+        found = Ok(Some(path));
+    }
+    if let (Some(old), Ok(None) | Err(_)) = (&old, &found) {
+        search.keep(old, stopping)?;
     }
     let path = match found {
         Ok(Some(path)) => path,
         Ok(None) if old.is_some() => {
-            return Ok(Outcome::End(End::Skipped, format!("Bazarr found no other subtitle{put_back}")));
+            return Ok(Outcome::End(End::Skipped, "Bazarr found no other subtitle, the old one was kept".into()));
         }
         Ok(None) => return Ok(Outcome::End(End::Skipped, "Bazarr found no subtitle".into())),
         Err(e) if e.is::<Cancelled>() => return Err(e),
-        Err(e) => return Err(e.context(format!("could not get another subtitle{put_back}"))),
+        Err(e) if old.is_some() => return Err(e.context("could not get another subtitle, the old one was kept")),
+        Err(e) => return Err(e.context("could not get a subtitle")),
     };
-    if fs::read(&path).is_ok_and(|new| before.as_ref().is_some_and(|old| *old == texts(&new))) {
-        note("It has the same text as before");
+    let backup = old.as_ref().and_then(|old| old.kept.as_ref()).map(|kept| &kept.backup);
+    let before = backup.and_then(|b| fs::read(app.folder("backups").join(b)).ok()).map(|b| texts(&b));
+    if fs::read(&path).is_ok_and(|new| before.is_some_and(|old| old == texts(&new))) {
+        search.note("It has the same text as before");
+    }
+    if let Some(old) = old.as_ref().filter(|old| old.path != path) {
+        search.retire(old)?;
     }
 
     let id = {
@@ -392,7 +586,7 @@ fn fetch_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
             None => task.video.clone(),
         };
         let id = catalog::subtitle_id(&c, &l, &video, &path.to_string_lossy())?;
-        if let Some(name) = &backup {
+        if let Some(name) = backup {
             c.execute(
                 "INSERT INTO results (subtitle_id, at, status, message, backup) VALUES (?, ?, 'replaced', 'Bazarr downloaded another subtitle', ?)",
                 params![id, db::now(), name],
@@ -409,6 +603,7 @@ fn fetch_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
         }
         id
     };
+    forget_kept(app, task.id)?;
     app.queue.wake();
     app.emit("task", json!({ "subtitle": id, "job": task.job }));
     Ok(Outcome::End(End::Done, "Bazarr downloaded a new subtitle".into()))
@@ -527,10 +722,17 @@ pub fn clean_up(app: &App) -> Result<()> {
         let age = fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         age.is_some_and(|a| a.as_secs() > days * day as u64)
     };
+    let needed: HashSet<String> = {
+        let c = app.db.get();
+        let mut q = c.prepare(
+            "SELECT json_extract(data, '$.backup') FROM tasks WHERE action = 'replace' AND json_extract(data, '$.backup') IS NOT NULL",
+        )?;
+        q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
     for entry in fs::read_dir(app.folder("backups")).into_iter().flatten().flatten() {
-        if too_old(&entry.path(), app.config.backup_days) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !needed.contains(&name) && too_old(&entry.path(), app.config.backup_days) {
             fs::remove_file(entry.path())?;
-            let name = entry.file_name().to_string_lossy().into_owned();
             app.db.get().execute("UPDATE results SET backup = NULL WHERE backup = ?", [name])?;
         }
     }

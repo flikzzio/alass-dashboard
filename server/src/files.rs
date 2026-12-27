@@ -1,23 +1,92 @@
 //! File writes that can't leave a half-written subtitle behind.
 
-use std::{fs, io, io::Write, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    io::Write,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
+use tempfile::NamedTempFile;
 
 /// Replaces a file in one step: the data goes to a temporary file in the same folder, which is then renamed over the
 /// original. Owner and permissions are kept, and a symlink stays a symlink.
 pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let dir = target.parent().ok_or_else(|| io::Error::other("not a file path"))?;
-    let mut tmp = tempfile::Builder::new().prefix(".sync-").suffix(".tmp").tempfile_in(dir)?;
-    tmp.write_all(data)?;
+    let tmp = beside(&target, data)?;
     match fs::metadata(&target) {
         Ok(old) => keep_owner(tmp.path(), &old)?,
         Err(_) => default_mode(tmp.path())?,
     }
     tmp.as_file().sync_all()?;
     tmp.persist(&target).map_err(|e| e.error)?;
-    #[cfg(unix)]
-    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    sync_folder(&target);
     Ok(())
+}
+
+fn beside(target: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
+    let dir = target.parent().ok_or_else(|| io::Error::other("not a file path"))?;
+    let mut tmp = tempfile::Builder::new().prefix(".sync-").suffix(".tmp").tempfile_in(dir)?;
+    tmp.write_all(data)?;
+    Ok(tmp)
+}
+
+/// Fails if no file could be put next to this one.
+pub fn check_folder(file: &Path) -> io::Result<()> {
+    beside(file, b"").map(drop)
+}
+
+fn sync_folder(_file: &Path) {
+    #[cfg(unix)]
+    let _ = _file.parent().map(|d| fs::File::open(d).and_then(|d| d.sync_all()));
+}
+
+/// A subtitle as it was before something else may delete it: the name of its backup, and what makes the restored file
+/// the same version as the original.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Kept {
+    pub backup: String,
+    #[serde(flatten)]
+    pub stamp: Stamp,
+    pub mode: Option<u32>,
+}
+
+impl Kept {
+    pub fn of(path: &Path, folder: &Path) -> io::Result<Self> {
+        let stamp = stamp(path)?;
+        #[cfg(unix)]
+        let mode = Some(std::os::unix::fs::MetadataExt::mode(&fs::metadata(path)?) & 0o777);
+        #[cfg(not(unix))]
+        let mode = None;
+        Ok(Kept { backup: back_up(path, folder)?, stamp, mode })
+    }
+
+    /// Puts the file back if it is missing, and tells whether it had to. A file that has turned up there in the
+    /// meantime is never overwritten. The old date stays, so the file doesn't look like a new download.
+    pub fn put_back(&self, path: &Path, folder: &Path) -> io::Result<bool> {
+        if path.exists() {
+            return Ok(false);
+        }
+        let tmp = beside(path, &fs::read(folder.join(&self.backup))?)?;
+        default_mode(tmp.path())?;
+        #[cfg(unix)]
+        if let Some(mode) = self.mode {
+            fs::set_permissions(tmp.path(), std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+        }
+        tmp.as_file().set_modified(UNIX_EPOCH + Duration::from_millis(self.stamp.modified.max(0) as u64))?;
+        tmp.as_file().sync_all()?;
+        let put = match tmp.persist_noclobber(path) {
+            Ok(_) => true,
+            Err(e) if path.exists() => {
+                drop(e);
+                false
+            }
+            // some network and pooled file systems can't do that in one step
+            Err(e) => e.file.persist(path).map(|_| true).map_err(|e| e.error)?,
+        };
+        sync_folder(path);
+        Ok(put)
+    }
 }
 
 #[cfg(unix)]
@@ -50,7 +119,7 @@ fn default_mode(_: &Path) -> io::Result<()> {
 }
 
 /// Identifies a version of a file, to notice when something else has changed it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Stamp {
     pub size: u64,
     /// Milliseconds since 1970.
@@ -59,7 +128,7 @@ pub struct Stamp {
 
 pub fn stamp(path: &Path) -> io::Result<Stamp> {
     let m = fs::metadata(path)?;
-    let modified = m.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let modified = m.modified()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     Ok(Stamp { size: m.len(), modified })
 }
 
@@ -165,6 +234,38 @@ mod tests {
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read(&file).unwrap(), b"new");
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o664);
+    }
+
+    #[test]
+    fn a_kept_file_comes_back_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, store) = (dir.path().join("a.en.srt"), dir.path().join("backups"));
+        fs::write(&file, "old").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_millis(1_600_000_000_123)))
+            .unwrap();
+        let before = stamp(&file).unwrap();
+        let kept = Kept::of(&file, &store).unwrap();
+        assert!(!kept.put_back(&file, &store).unwrap(), "it is still there");
+        fs::remove_file(&file).unwrap();
+        assert!(kept.put_back(&file, &store).unwrap());
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert_eq!(stamp(&file).unwrap(), before, "the same version as before");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "nothing else stays behind");
+    }
+
+    #[test]
+    fn a_new_download_is_not_overwritten_by_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, store) = (dir.path().join("a.en.srt"), dir.path().join("backups"));
+        fs::write(&file, "old").unwrap();
+        let kept = Kept::of(&file, &store).unwrap();
+        fs::write(&file, "a new one").unwrap();
+        assert!(!kept.put_back(&file, &store).unwrap());
+        assert_eq!(fs::read(&file).unwrap(), b"a new one");
+        assert_ne!(stamp(&file).unwrap(), kept.stamp);
     }
 
     #[test]
