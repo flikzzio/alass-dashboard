@@ -53,7 +53,8 @@ RUN git init -q /whisper && cd /whisper \
  && git fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp 96ec4d9823e9d0211944172da35f9f29134af990 \
  && git checkout -q FETCH_HEAD
 COPY transcriber/ /src/
-RUN cmake -S /src -B /build -G Ninja -DWHISPER_SOURCE=/whisper -DCMAKE_BUILD_TYPE=Release \
+RUN git -C /whisper apply /src/encoder.patch \
+ && cmake -S /src -B /build -G Ninja -DWHISPER_SOURCE=/whisper -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
       -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/build/bin -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=/build/bin \
       -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \

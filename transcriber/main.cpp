@@ -239,7 +239,7 @@ whisper_alignment_heads_preset heads_for(whisper_context * ctx, const std::strin
 whisper_context * load(const std::string & path, whisper_alignment_heads_preset heads) {
     whisper_context_params cp = whisper_context_default_params();
     cp.use_gpu = false;
-    cp.flash_attn = false; // word alignment needs the plain attention weights
+    cp.flash_attn = false; // word alignment needs the decoder's plain attention weights, see encoder.patch for the rest
     cp.dtw_token_timestamps = heads != WHISPER_AHEADS_NONE;
     cp.dtw_aheads_preset = heads;
     return whisper_init_from_file_with_params(path.c_str(), cp);

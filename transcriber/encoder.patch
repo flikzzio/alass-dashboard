@@ -1,0 +1,14 @@
+Flash attention in the encoder only, which needs less memory and time. The decoder has to keep the plain attention, as the
+word times are read from its weights.
+
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -2181,7 +2181,7 @@ static struct ggml_cgraph * whisper_build_graph_encoder(
+                         ggml_reshape_3d(ctx0, Qcur, n_state_head, n_head, n_ctx),
+                         0, 2, 1, 3);
+ 
+-            if (wctx.params.flash_attn) {
++            if (true) {
+                 ggml_build_forward_expand(gf, ggml_cpy(ctx0, Kcur, ggml_view_1d(ctx0, kv_pad.k, n_ctx*n_state, 0)));
+                 ggml_build_forward_expand(gf, ggml_cpy(ctx0, Vcur, ggml_view_1d(ctx0, kv_pad.v, n_ctx*n_state, 0)));
+ 
