@@ -409,7 +409,15 @@ test("work continues after the container is killed", { skip: !CONTAINER }, async
   assert.deepEqual(readFileSync(join(film, "Tears of Steel (2012).en.srt")), golden("en.cut.srt"));
   docker("start", CONTAINER);
   await until("the server", () => fetch(`${URL_}/healthz`).then((r) => r.ok, () => false), 60);
-  assert.equal((await jobDone(id)).tasks[0].state, "done", "the session and the job are still there");
+  let peak = 0;
+  const { tasks } = await until(`job ${id}`, async () => {
+    const lines = docker("exec", CONTAINER, "sh", "-c", "grep -hE '^(Name|VmHWM)' /proc/[0-9]*/status || true").split("\n");
+    peak = Math.max(peak, parseInt(lines[lines.findIndex((l) => /^Name:\s*transcriber/.test(l)) + 1]?.replace(/\D+/, "")) || 0);
+    const j = await ok("GET", `/jobs/${id}`);
+    return j.job.finished && j;
+  });
+  console.log(`memory of the transcriber: ${(peak / 1024).toFixed(0)} MB`);
+  assert.equal(tasks[0].state, "done", "the session and the job are still there");
   assert.ok(off(join(film, "Tears of Steel (2012).en.srt")).median < 0.35);
 });
 

@@ -116,4 +116,4 @@ LABEL org.opencontainers.image.title="alass-dashboard" \
       org.opencontainers.image.description="Re-times Bazarr subtitles to the speech in the video, with a web dashboard" \
       org.opencontainers.image.source="https://github.com/flikzzio/alass-dashboard" \
       org.opencontainers.image.licenses="MIT AND GPL-3.0-only AND LGPL-2.1-or-later" \
-      org.opencontainers.image.version="$VERSION"
+      org.opencontainers.image.version="${VERSION#v}"
