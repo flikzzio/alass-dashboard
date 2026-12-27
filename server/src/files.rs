@@ -31,6 +31,24 @@ fn beside(target: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
     Ok(tmp)
 }
 
+/// Deletes the temporary files that a crash has left in a folder. Nothing may be writing there yet.
+pub fn remove_leftovers(folder: &Path) {
+    let ours = |name: &str| {
+        let random = name.strip_prefix(".sync-").and_then(|n| n.strip_suffix(".tmp"));
+        random
+            .or(name.strip_prefix(".model-"))
+            .is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(ours) {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => println!("removed {}, a crash had left it behind", entry.path().display()),
+                Err(e) => eprintln!("could not remove {}: {e}", entry.path().display()),
+            }
+        }
+    }
+}
+
 /// Fails if no file could be put next to this one.
 pub fn check_folder(file: &Path) -> io::Result<()> {
     beside(file, b"").map(drop)
@@ -219,6 +237,26 @@ mod tests {
         let file = dir.path().join("gone").join("a.srt");
         assert!(replace(&file, b"new").is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn removes_only_its_own_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.srt");
+        fs::write(&file, "old").unwrap();
+        for tmp in
+            [beside(&file, b"half").unwrap(), tempfile::Builder::new().prefix(".model-").tempfile_in(&dir).unwrap()]
+        {
+            tmp.keep().unwrap();
+        }
+        let others = [".sync-notes.tmp", ".sync-abc123.srt", ".syncthing.a.srt.tmp", ".model-large", "a.srt"];
+        for name in others {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), others.len() + 2);
+        remove_leftovers(dir.path());
+        assert!(others.iter().all(|name| dir.path().join(name).exists()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), others.len());
     }
 
     #[cfg(unix)]

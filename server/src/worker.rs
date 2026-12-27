@@ -397,6 +397,25 @@ pub fn put_back_missing(app: &App) -> Result<()> {
     Ok(())
 }
 
+/// Deletes the temporary files that a crash has left behind: in our own folders, and next to the subtitles that were being
+/// synced. Has to run before anything else gets to work.
+pub fn remove_leftovers(app: &App) -> Result<()> {
+    let mut folders: HashSet<PathBuf> = ["backups", "cache", "models"].iter().map(|name| app.folder(name)).collect();
+    {
+        let c = app.db.get();
+        let mut q =
+            c.prepare("SELECT s.path FROM tasks t JOIN subtitles s ON s.id = t.subtitle_id WHERE t.state = 'running'")?;
+        for path in q.query_map([], |r| r.get::<_, String>(0))? {
+            let path = PathBuf::from(path?);
+            // a link is written where it points to
+            let written = [fs::canonicalize(&path).unwrap_or_default(), path];
+            folders.extend(written.iter().filter_map(|p| Some(p.parent()?.to_owned())));
+        }
+    }
+    folders.iter().for_each(|folder| files::remove_leftovers(folder));
+    Ok(())
+}
+
 /// Makes a call that older versions of Bazarr only answer once their search is over. `meanwhile` runs in the meantime
 /// and tells whether a cancelled task may stop waiting.
 fn ask(

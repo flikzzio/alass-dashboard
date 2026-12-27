@@ -34,6 +34,7 @@ fn serve() -> Result<()> {
     })?;
 
     let app = App::new(config)?;
+    worker::remove_leftovers(&app)?;
     queue::recover(&app)?;
     worker::put_back_missing(&app)?;
     worker::start(&app);
