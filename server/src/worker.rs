@@ -500,16 +500,18 @@ impl Search<'_> {
     }
 
     /// Bans the current subtitle, which makes Bazarr delete its file and look for another one. The file is put back the
-    /// moment it is gone. False if Bazarr doesn't know where the subtitle came from.
+    /// moment it is gone. False if it is banned already, or Bazarr doesn't know where it came from.
     fn ban(&self) -> Result<bool> {
         let Some(Old { path, kept: Some(kept), .. }) = self.old else { return Ok(false) };
         let (l, item) = (self.library.clone(), self.item);
         let remote = l.to_remote(&path.to_string_lossy());
+        // The newest download is the current file. When that is banned already, as after a restart, an older one has
+        // nothing to do with it.
         let known = Bazarr::of(&l).history(item)?.into_iter().find_map(|h| {
-            let same = h.subtitles_path.as_deref() == Some(&remote) && !h.blacklisted;
-            same.then_some(h.provider.zip(h.subs_id)).flatten()
+            let same = h.subtitles_path.as_deref() == Some(&remote);
+            same.then_some(h.provider.zip(h.subs_id).zip(Some(h.blacklisted))).flatten()
         });
-        let Some((provider, id)) = known else { return Ok(false) };
+        let Some(((provider, id), false)) = known else { return Ok(false) };
         files::check_folder(path)
             .context("nothing was changed, as the old subtitle couldn't be put back in its folder")?;
         self.note(&format!("Banning the current subtitle from {provider} and looking for another one"));

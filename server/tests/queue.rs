@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -540,17 +540,15 @@ fn subtitles_that_are_gone_are_forgotten() {
 /// Replaces the subtitle of a film. From the request on that makes Bazarr delete it, `then` gets the folder and the
 /// number of each request, and tells the status of the answer. `wanted` is what the film lacks before.
 fn replace(wanted: Value, mut then: impl FnMut(&Path, usize) -> u16 + Send + 'static) -> (Place, String, String) {
-    let p = Place::new();
-    let dir = p.dir.path().to_owned();
     let mut asked = None;
-    p.connect(serve(move |request| {
+    replace_with(move |dir, request| {
         if request == "post /api/movies/blacklist" {
             fs::remove_file(dir.join("1.en.srt")).unwrap();
             asked = Some(0);
         }
         let status = asked.as_mut().map_or(200, |n| {
             *n += 1;
-            then(&dir, *n - 1)
+            then(dir, *n - 1)
         });
         let there = |name: &str| dir.join(name).exists();
         let data = match request {
@@ -570,7 +568,14 @@ fn replace(wanted: Value, mut then: impl FnMut(&Path, usize) -> u16 + Send + 'st
             _ => json!([]),
         };
         (status, data)
-    }));
+    })
+}
+
+/// Replaces the subtitle of a film with the Bazarr that gives these answers. It has the films in the folder it gets.
+fn replace_with(mut answer: impl FnMut(&Path, &str) -> (u16, Value) + Send + 'static) -> (Place, String, String) {
+    let p = Place::new();
+    let dir = p.dir.path().to_owned();
+    p.connect(serve(move |request| answer(&dir, request)));
     p.add("replace", "manual", &[&[1]]);
     let data = json!({ "item": { "kind": "movies", "movie": 1 }, "hi": false, "forced": false }).to_string();
     p.app.db.get().execute("UPDATE tasks SET data = ?", [data]).unwrap();
@@ -629,4 +634,41 @@ fn a_replacement_may_be_of_the_other_kind() {
     assert_eq!(state, "done", "{message}");
     assert!(!p.file(1).exists(), "the old one goes");
     assert_eq!(fs::read_to_string(p.dir.path().join("1.en.hi.srt")).unwrap(), "new");
+}
+
+/// The newest download in Bazarr's history is the current file. When it is banned already, as after a restart, an older
+/// one has nothing to do with it.
+#[test]
+fn an_older_subtitle_is_not_banned_instead() {
+    let bans = Arc::new(AtomicUsize::new(0));
+    let counted = bans.clone();
+    let (p, state, message) = replace_with(move |dir, request| {
+        let subtitle = "/movies/1.en.srt";
+        let download = |id: &str, blacklisted: bool| {
+            json!({
+                "action": 1, "radarrId": 1, "subtitles_path": subtitle, "provider": "p", "subs_id": id,
+                "blacklisted": blacklisted,
+            })
+        };
+        let data = match request {
+            "post /api/movies/blacklist" => {
+                counted.fetch_add(1, Relaxed);
+                json!([])
+            }
+            "patch /api/movies/subtitles" => {
+                fs::write(dir.join("1.en.srt"), "new").unwrap();
+                json!([])
+            }
+            "get /api/movies" => json!([{
+                "radarrId": 1, "title": "Film", "path": "/movies/1.mkv",
+                "subtitles": [{ "code2": "en", "path": subtitle }], "missing_subtitles": [],
+            }]),
+            "get /api/movies/history" => json!([download("2", true), download("1", false)]),
+            _ => json!([]),
+        };
+        (200, data)
+    });
+    assert_eq!(state, "done", "{message}");
+    assert_eq!(fs::read_to_string(p.file(1)).unwrap(), "new");
+    assert_eq!(bans.load(Relaxed), 0);
 }
