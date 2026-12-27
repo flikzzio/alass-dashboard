@@ -12,7 +12,7 @@ import { SettingsPage } from "./pages/settings";
 import { TitlePage } from "./pages/title";
 import { SubtitleDrawer } from "./subtitle";
 import type { Kind, Library, Queue, Task } from "./types";
-import { Loading, Toasts, useLibraries } from "./ui";
+import { Loading, TimeLeft, Toasts, useLibraries } from "./ui";
 
 export function App() {
   const s = session.use();
@@ -79,7 +79,7 @@ function Main() {
 
 function Side({ libraries, current }: { libraries: Library[]; current: Library }) {
   const [path, go] = useLocation();
-  const { data: queue } = useApi<Queue>("/jobs?limit=30");
+  const { data: queue, at } = useApi<Queue>("/jobs?limit=30");
   const open = queue?.jobs.reduce((n, j) => n + j.queued + j.running, 0) ?? 0;
   const kind = path.match(/^\/library\/\d+\/(\w+)/)?.[1];
   const links: [string, IconName, string, number?][] = [
@@ -114,19 +114,20 @@ function Side({ libraries, current }: { libraries: Library[]; current: Library }
           );
         })}
       </nav>
-      {queue?.running.map((t) => <Working key={t.id} task={t} />)}
+      {queue?.running.map((t) => <Working key={t.id} task={t} at={at} />)}
       {queue?.paused && <p className="side-note"><Icon name="pause" size={14} />The queue is paused</p>}
     </aside>
   );
 }
 
-function Working({ task }: { task: Task }) {
+function Working({ task, at }: { task: Task; at?: number }) {
   const live = useLive(task.id);
   const progress = live?.progress || task.progress || 0;
   return (
     <Link href={`/queue/${task.job}`} className="working">
       <span className="working-label">{task.label}</span>
       <span className="muted">{live?.lines.at(-1) ?? task.step ?? "Starting"}</span>
+      {task.eta !== null && <span className="muted"><TimeLeft seconds={task.eta} at={at} /></span>}
       <span className="progress"><span className={progress ? "" : "progress-unknown"} style={progress ? { width: `${progress * 100}%` } : undefined} /></span>
     </Link>
   );

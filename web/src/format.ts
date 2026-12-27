@@ -23,6 +23,17 @@ export function duration(s: number): string {
   return s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 }
 
+/** Time left, as roughly as it is known. */
+export function timeLeft(s: number): string {
+  if (s < 10) return "almost done";
+  if (s < 60) return "less than a minute left";
+  const min = s < 600 ? Math.round(s / 60) : Math.round(s / 300) * 5;
+  if (min < 60) return `about ${min} min left`;
+  if (s > 36000) return `about ${number(Math.round(s / 3600))} h left`;
+  const halves = Math.round(s / 1800);
+  return `about ${Math.floor(halves / 2)} h${halves % 2 ? " 30 min" : ""} left`;
+}
+
 export function ago(at: number): string {
   const s = Date.now() / 1000 - at;
   if (s < 45) return "just now";

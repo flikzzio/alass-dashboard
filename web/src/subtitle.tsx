@@ -54,7 +54,7 @@ function Drawer({ id, onClose }: { id: number; onClose: () => void }) {
           {replacing && (
             <Confirm title="Replace this subtitle?" action="Replace" onClose={() => setReplacing(false)}
               onYes={() => startJob({ action: "replace", library: s.library_id, kind: s.kind ?? undefined, title: s.title_id ?? undefined, subtitles: [s.id] })}>
-              <p>Bazarr bans the current version and looks for another one, which is then synced. If there is no other, the current one comes back.</p>
+              <p>Bazarr bans the current version and looks for another one, which is then synced. The current one stays in place until another one arrives.</p>
             </Confirm>
           )}
         </>

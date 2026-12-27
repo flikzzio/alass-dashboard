@@ -62,6 +62,8 @@ export async function send<T = unknown>(method: string, path: string, body?: unk
 interface Snapshot<T> {
   data?: T;
   error?: ApiError;
+  /** When the data was read. */
+  at?: number;
 }
 
 interface Item {
@@ -93,10 +95,10 @@ async function load(path: string) {
   i.loading = true;
   i.stale = false;
   try {
-    i.snapshot = { data: await send("GET", path) };
+    i.snapshot = { data: await send("GET", path), at: Date.now() };
   } catch (e) {
     // keep showing what is there when only a refresh failed
-    i.snapshot = { data: i.snapshot.data, error: e as ApiError };
+    i.snapshot = { ...i.snapshot, error: e as ApiError };
   }
   i.loading = false;
   i.users.forEach((u) => u());
@@ -129,6 +131,27 @@ export function refresh(match: (path: string) => boolean = () => true) {
     if (i.users.size && !document.hidden) void load(path);
   }
 }
+
+// ---- time ----
+
+let now = Date.now();
+let ticking: ReturnType<typeof setInterval> | undefined;
+const watchers = new Set<() => void>();
+
+/** The time, brought up to date every few seconds while something on the page shows it. */
+export const useNow = () => useSyncExternalStore((update) => {
+  watchers.add(update);
+  ticking ??= setInterval(() => {
+    now = Date.now();
+    watchers.forEach((w) => w());
+  }, 5000);
+  return () => {
+    watchers.delete(update);
+    if (watchers.size) return;
+    clearInterval(ticking);
+    ticking = undefined;
+  };
+}, () => now);
 
 // ---- events ----
 
@@ -179,14 +202,14 @@ function onEvent({ type, data }: ServerEvent) {
     case "queue":
       return soon("/jobs");
     case "job":
-      return soon("/jobs", "/subtitles/");
+      return soon("/jobs", "/subtitles/", "/problems");
     case "task":
       if (data.state && data.state !== "running" && data.id !== undefined && live.get().has(data.id)) {
         const next = new Map(live.get());
         next.delete(data.id);
         live.set(next);
       }
-      return data.state === "running" ? soon("/jobs") : soon("/jobs", "/tasks", "/subtitles", "/activity", "/overview", "/libraries/");
+      return data.state === "running" ? soon("/jobs") : soon("/jobs", "/tasks", "/subtitles", "/problems", "/activity", "/overview", "/libraries/");
     default:
       return refresh();
   }

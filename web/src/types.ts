@@ -131,6 +131,12 @@ export interface Job {
   failed: number;
   skipped: number;
   cancelled: number;
+  /** Tasks that cancelling the job stops. The sync of a subtitle that was just replaced isn't one of them. */
+  open: number;
+  /** The first of the jobs that were started together with this one. */
+  batch: number | null;
+  /** Seconds left, if that can be told. */
+  eta: number | null;
 }
 
 export interface Task {
@@ -147,12 +153,42 @@ export interface Task {
   message: string;
   progress?: number;
   step?: string | null;
+  eta: number | null;
 }
 
 export interface Queue {
   jobs: Job[];
   running: Task[];
   paused: boolean;
+}
+
+export interface JobDetail {
+  job: Job;
+  tasks: Task[];
+  /** Unfinished jobs that were started together, this one included. */
+  together: number;
+  paused: boolean;
+}
+
+/** How many subtitles were queued, and why others were left out. */
+export interface Added {
+  id: number | null;
+  jobs: number;
+  added: number;
+  busy: number;
+  unknown: number;
+}
+
+/** The subtitles of a library that have a problem now. */
+export interface Problems {
+  id: number;
+  name: string;
+  total: number;
+  /** Something is waiting or running for them. */
+  busy: number;
+  /** Bazarr doesn't know what they belong to, so they can't be replaced. */
+  unknown: number;
+  both: number;
 }
 
 export interface Overview {

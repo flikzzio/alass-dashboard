@@ -2,6 +2,7 @@ import { Link } from "wouter";
 import { useApi } from "../api";
 import { Days, WasOff } from "../charts";
 import { number, seconds } from "../format";
+import { FixProblems } from "../problems";
 import type { Library, Overview } from "../types";
 import { Loading, Notice, Page, StatusBar, StatusLegend } from "../ui";
 import { Results } from "./activity";
@@ -46,10 +47,13 @@ function Content({ data }: { data: Overview }) {
         <p className="hero-line"><b>{number(fine)}</b> of {number(total)} subtitles are in sync</p>
         <StatusBar counts={data.status} />
         <StatusLegend counts={data.status} />
-        <p className="muted">
-          {data.error !== null && <>Their lines typically start {seconds(data.error)} from the speech. </>}
-          {problems > 0 && <Link href="/activity?status=problems">See the {number(problems)} with problems</Link>}
-        </p>
+        {data.error !== null && <p className="muted">Their lines typically start {seconds(data.error)} from the speech.</p>}
+        {problems > 0 && (
+          <div className="actions">
+            <Link href="/activity?status=problems" className="hero-link">See the {number(problems)} with problems</Link>
+            <FixProblems />
+          </div>
+        )}
       </section>
       <div className="columns">
         <section className="card">

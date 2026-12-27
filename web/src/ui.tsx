@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useSearch } from "wouter";
-import { type ApiError, send, useApi } from "./api";
-import { count, language, number, STATUS } from "./format";
+import { type ApiError, send, useApi, useNow } from "./api";
+import { count, language, number, STATUS, timeLeft } from "./format";
 import { Icon, type IconName, StatusIcon } from "./icons";
-import type { JobRequest, Kind, Library, Status, Subtitle } from "./types";
+import type { Added, JobRequest, Kind, Library, Status, Subtitle } from "./types";
 
 // ---- small pieces ----
 
@@ -48,6 +48,13 @@ export function Notice({ kind = "info", children }: { kind?: "info" | "warning" 
       <div>{children}</div>
     </div>
   );
+}
+
+/** Counts down from what the server said at some time. While the queue is paused, nothing gets less. */
+export function TimeLeft({ seconds, at = 0, paused }: { seconds: number; at?: number; paused?: boolean }) {
+  const now = useNow();
+  if (paused) return `paused, ${timeLeft(seconds)}`;
+  return timeLeft(seconds - Math.max(0, now - at) / 1000);
 }
 
 export function Empty({ title, children }: { title: string; children?: ReactNode }) {
@@ -219,22 +226,42 @@ export function Dialog({ title, onClose, children, side }: { title: string; onCl
   );
 }
 
-export function Confirm({ title, action, onYes, onClose, children }: { title: string; action: string; onYes: () => Promise<unknown>; onClose: () => void; children: ReactNode }) {
+export function Confirm({ title, action, look = "danger", disabled, onYes, onClose, children }: {
+  title: string;
+  action: string;
+  look?: "main" | "danger";
+  disabled?: boolean;
+  onYes: () => Promise<unknown>;
+  onClose: () => void;
+  children: ReactNode;
+}) {
   const [busy, run] = useAction();
   return (
     <Dialog title={title} onClose={onClose}>
       {children}
       <footer>
         <Button onClick={onClose}>Cancel</Button>
-        <Button look="danger" disabled={busy} onClick={async () => { if (await run(onYes)) onClose(); }}>{action}</Button>
+        <Button look={look} disabled={busy || disabled} onClick={async () => { if (await run(onYes)) onClose(); }}>{action}</Button>
       </footer>
     </Dialog>
   );
 }
 
 export async function startJob(job: JobRequest) {
-  const { id } = await send<{ id: number | null }>("POST", "/jobs", job);
-  toast(id === null ? "That is already waiting in the queue" : <>Added to the queue. <Link href={`/queue/${id}`}>Show</Link></>);
+  tellAdded(await send<Added>("POST", "/jobs", job));
+}
+
+export const WHY_UNKNOWN = "Bazarr doesn't know their show or movie";
+
+export function tellAdded({ id, jobs, busy, unknown }: Added) {
+  if (id === null) return toast("That is already waiting in the queue");
+  toast(
+    <>
+      Added to the queue. <Link href={jobs > 1 ? "/queue" : `/queue/${id}`}>Show</Link>
+      {unknown > 0 && <><br />{number(unknown)} left out: {WHY_UNKNOWN}.</>}
+      {busy > 0 && <><br />{number(busy)} left out: already in the queue.</>}
+    </>,
+  );
 }
 
 export type JobScope = Omit<JobRequest, "action" | "languages" | "only">;
@@ -264,7 +291,7 @@ export function JobDialog({ action, scope, what, languages, counts, onClose }: {
   return (
     <Dialog title={`${action === "sync" ? "Sync" : "Replace"} ${what}`} onClose={onClose}>
       {action === "replace" && (
-        <p className="muted">Bazarr looks for another version of each subtitle. The current one is banned there, and comes back if nothing else is found.</p>
+        <p className="muted">Bazarr looks for another version of each subtitle. The current one is banned there, but stays in place until another one arrives.</p>
       )}
       <fieldset>
         <legend>Subtitles</legend>

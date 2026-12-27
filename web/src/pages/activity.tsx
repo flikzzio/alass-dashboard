@@ -1,17 +1,24 @@
+import { useEffect } from "react";
 import { useApi } from "../api";
 import { ago, episode, language, seconds, STATUS, when } from "../format";
 import { StatusIcon } from "../icons";
-import type { ActivityRow, Library } from "../types";
+import { FixProblems } from "../problems";
+import type { ActivityRow, Library, Subtitle } from "../types";
 import { Empty, Loading, Page, Pager, Search, Select, useParam, useTyped } from "../ui";
 
 const FILTERS: [string, string, string][] = [
   ["", "All results", ""],
-  ["problems", "Still off or failed", "still_off,failed"],
+  ["problems", "Still off or failed now", "still_off,failed"],
   ["synced", "Synced", "synced"],
   ["in_sync", "Already in sync", "in_sync"],
   ["skipped", "Skipped", "skipped"],
   ["replaced", "Replaced or put back", "replaced,restored"],
 ];
+
+/** A subtitle with its latest result, shown like an entry of the history. */
+const current = (s: Subtitle & { message: string | null }): ActivityRow => ({
+  ...s, subtitle: s.id, at: s.synced ?? 0, message: s.message ?? "", seconds: null, report: null, backup: false,
+});
 
 export function Activity({ libraries }: { libraries: Library[] }) {
   const [status, setStatus] = useParam("status");
@@ -21,9 +28,22 @@ export function Activity({ libraries }: { libraries: Library[] }) {
   const [text, setText] = useTyped(q, setQ);
   const query = new URLSearchParams({ status: FILTERS.find((f) => f[0] === status)?.[2] ?? "", q, offset });
   if (library) query.set("library", library);
-  const { data, error } = useApi<{ total: number; rows: ActivityRow[] }>(`/activity?${query}`);
+  // an old problem may be long solved, so this one shows how things are now instead of the history
+  const problems = status === "problems";
+  const history = useApi<{ total: number; rows: ActivityRow[] }>(problems ? null : `/activity?${query}`);
+  const now = useApi<{ total: number; rows: (Subtitle & { message: string | null })[] }>(problems ? `/subtitles?${query}` : null);
+  const { error } = problems ? now : history;
+  const data = problems ? now.data && { total: now.data.total, rows: now.data.rows.map(current) } : history.data;
+  const gone = !!data?.total && !data.rows.length;
+  useEffect(() => {
+    if (gone) setOffset("0");
+  });
   return (
-    <Page title="Activity" about="Everything that was done to a subtitle. Select a row to see how it went.">
+    <Page
+      title="Activity"
+      about={problems ? "Subtitles that are off or failed right now. Select one to see its history." : "Everything that was done to a subtitle. Select a row to see how it went."}
+      actions={problems && !!data?.total && <FixProblems library={library} q={q} />}
+    >
       <div className="filters">
         <Search value={text} onChange={setText} placeholder="Search by title or file" />
         <Select label="Result" value={status} onChange={setStatus} options={FILTERS.map(([v, l]) => [v, l])} />
@@ -37,7 +57,9 @@ export function Activity({ libraries }: { libraries: Library[] }) {
           <Pager offset={+offset} total={data.total} onChange={(o) => setOffset(String(o))} />
         </section>
       ) : (
-        <Empty title="No results">{q || status || library ? "Nothing matches these filters." : "They appear once a subtitle has been synced."}</Empty>
+        <Empty title={problems ? "No problems" : "No results"}>
+          {q || library || (status && !problems) ? "Nothing matches these filters." : problems ? "No subtitle is still off or failed." : "They appear once a subtitle has been synced."}
+        </Empty>
       )}
     </Page>
   );
@@ -57,7 +79,7 @@ export function Results({ rows, library }: { rows: ActivityRow[]; library?: bool
               <span className="row-note">{r.message}</span>
             </span>
             {r.status === "synced" && r.report?.was != null && <span className="row-value" title="Typical distance from the speech before">was {seconds(r.report.was)}</span>}
-            <time className="muted" dateTime={new Date(r.at * 1000).toISOString()} title={when(r.at)}>{ago(r.at)}</time>
+            {r.at > 0 && <time className="muted" dateTime={new Date(r.at * 1000).toISOString()} title={when(r.at)}>{ago(r.at)}</time>}
           </button>
         </li>
       ))}
