@@ -21,6 +21,7 @@ use std::{
     cell::OnceCell,
     collections::HashSet,
     fs,
+    io::ErrorKind,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
@@ -864,6 +865,14 @@ pub fn clean_up(app: &App) -> Result<()> {
         let age = fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         age.is_some_and(|a| a.as_secs() > days * day as u64)
     };
+    // one that can't be deleted is no reason to keep all the others
+    let delete = |path: &Path| match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            eprintln!("could not delete {}: {e}", path.display());
+            false
+        }
+        _ => true,
+    };
     let needed: HashSet<String> = {
         let c = app.db.get();
         let mut q = c.prepare(
@@ -873,8 +882,7 @@ pub fn clean_up(app: &App) -> Result<()> {
     };
     for entry in fs::read_dir(app.folder("backups")).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !needed.contains(&name) && too_old(&entry.path(), app.config.backup_days) {
-            fs::remove_file(entry.path())?;
+        if !needed.contains(&name) && too_old(&entry.path(), app.config.backup_days) && delete(&entry.path()) {
             app.db.get().execute("UPDATE results SET backup = NULL WHERE backup = ?", [name])?;
         }
     }
@@ -902,7 +910,7 @@ pub fn clean_up(app: &App) -> Result<()> {
         let name = entry.file_name().to_string_lossy().into_owned();
         let key = name.split('.').next().unwrap_or_default();
         if gone.contains(&key) && too_old(&entry.path(), 7) {
-            fs::remove_file(entry.path())?;
+            delete(&entry.path());
         }
     }
     let c = app.db.get();

@@ -446,6 +446,44 @@ fn catching_up_brings_nothing_back() {
     assert_eq!(jobs(), 0, "too old to know what was done about it");
 }
 
+/// One file that can't be deleted used to keep all the others as well.
+#[cfg(unix)]
+#[test]
+fn cleaning_up_goes_on_after_an_error() {
+    let p = Place::new();
+    let (backups, cache) = (p.app.folder("backups"), p.app.folder("cache"));
+    let old = |path: &Path| fs::File::open(path).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    // a folder can't be deleted like a file
+    let stuck = [backups.join("stuck"), cache.join("stuck.words")];
+    let others = [backups.join("a"), backups.join("z"), cache.join("a.words"), cache.join("stuck.speech")];
+    for path in &stuck {
+        fs::create_dir_all(path).unwrap();
+        old(path);
+    }
+    for path in &others {
+        fs::write(path, "").unwrap();
+        old(path);
+    }
+    p.set(
+        "INSERT INTO results (subtitle_id, at, status, message, backup)
+             VALUES (1, 0, 'synced', '', 'a'), (2, 0, 'synced', '', 'stuck'), (3, 0, 'synced', '', 'z')",
+    );
+    let gone = p.dir.path().join("gone.mkv");
+    p.set(&format!("INSERT INTO cached_videos VALUES ('a', '{0}'), ('stuck', '{0}')", gone.display()));
+    worker::clean_up(&p.app).unwrap();
+
+    for path in &others {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    let left = |sql: &str| -> Vec<String> {
+        let c = p.app.db.get();
+        let mut q = c.prepare(sql).unwrap();
+        q.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    assert_eq!(left("SELECT backup FROM results WHERE backup IS NOT NULL"), ["stuck"], "it can still be restored");
+    assert_eq!(left("SELECT key FROM cached_videos"), ["stuck"], "the next clean-up tries it again");
+}
+
 /// The 90 minutes for a video that is still being written begin when that is noticed, not when the task was added.
 #[test]
 fn waiting_in_the_queue_is_not_waiting_for_the_video() {
