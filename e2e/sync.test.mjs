@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { request } from "node:http";
 import { readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DELAY, Dashboard, MEDIA_IN, docker, golden, off, until } from "./setup.mjs";
+import { DELAY, Dashboard, MEDIA_IN, docker, off, srt, until } from "./setup.mjs";
 
 const home = new Dashboard("sync", 8899);
 const { call, ok, hook, jobDone, subtitle, container, season, film } = home;
@@ -17,7 +17,7 @@ const FILM_FILE = join(film, "Tears of Steel (2012).en.srt");
 const jobOf = (got) => { assert.equal(got.status, 202, got.text); return +got.text.match(/job (\d+)/)[1]; };
 
 before(() => home.start(
-  { [E1_FILE]: "en.late.srt", [join(season, `${E2}.de.srt`)]: "de.early.srt", [FILM_FILE]: "en.cut.srt" },
+  { [E1_FILE]: "en.late", [join(season, `${E2}.de.srt`)]: "de.early", [FILM_FILE]: "en.cut" },
   "-e", `PUID=${process.getuid()}`, "-e", `PGID=${process.getgid()}`,
 ));
 after(() => home.stop());
@@ -66,10 +66,10 @@ test("a library is set up", async () => {
 });
 
 test("the webhook needs its key and a known folder", async () => {
-  const [video, srt] = [`${SHOW}/${E1}.mkv`, `${SHOW}/${E1}.en.srt`];
-  assert.equal((await hook(video, srt, "")).status, 401);
-  assert.equal((await hook(video, srt, "wrong")).status, 401);
-  assert.equal((await hook(video, srt, home.token, "/nowhere")).status, 404);
+  const [video, file] = [`${SHOW}/${E1}.mkv`, `${SHOW}/${E1}.en.srt`];
+  assert.equal((await hook(video, file, "")).status, 401);
+  assert.equal((await hook(video, file, "wrong")).status, 401);
+  assert.equal((await hook(video, file, home.token, "/nowhere")).status, 404);
   assert.equal((await hook("/tv/../etc/a.mkv", "/tv/../etc/a.srt")).status, 422);
   assert.equal((await hook("/other/a.mkv", "/other/a.srt")).status, 422);
   assert.equal((await hook("{{episode}}", "{{subtitles}}")).status, 400);
@@ -109,14 +109,14 @@ test("another language is aligned with a reference, and the backup can be put ba
   const s = await subtitle("S01E02");
   assert.equal(s.results[0].report.reference, "track in the video");
   await ok("POST", `/results/${s.results[0].id}/restore`);
-  assert.deepEqual(readFileSync(file), golden("de.early.srt"));
+  assert.deepEqual(readFileSync(file), srt("de.early"));
   assert.equal((await subtitle("S01E02")).status, "restored");
 });
 
 test("text in an old encoding survives", async () => {
   const file = join(season, `${E2}.fr.srt`);
   const line = "Où est le café, señor ? Déjà vu à la fenêtre, très bientôt.\n\nEncore là !";
-  const text = golden("en.late.srt").toString("utf8").replace(/\n[^\n]+\n\n(\d+)\n/g, (m, n) => (n % 3 ? m : `\n${line}\n\n${n}\n`));
+  const text = srt("en.late").toString("utf8").replace(/\n[^\n]+\n\n(\d+)\n/g, (m, n) => (n % 3 ? m : `\n${line}\n\n${n}\n`));
   writeFileSync(file, Buffer.from(text, "latin1"));
   const { tasks } = await jobDone(jobOf(await hook(`${SHOW}/${E2}.mkv`, `${SHOW}/${E2}.fr.srt`)));
   assert.match(tasks[0].message, /^Synced/);
@@ -126,7 +126,7 @@ test("text in an old encoding survives", async () => {
 
 test("a name without a language is no obstacle", async () => {
   const file = join(season, `${E2}.hi.srt`);
-  writeFileSync(file, golden("en.late.srt"));
+  writeFileSync(file, srt("en.late"));
   const { tasks } = await jobDone(jobOf(await hook(`${SHOW}/${E2}.mkv`, `${SHOW}/${E2}.hi.srt`)));
   assert.match(tasks[0].message, /^Synced, now [\d.]+ s from the speech$/, "compared with the speech itself");
   assert.ok(off(file).median < 0.35);
@@ -135,7 +135,7 @@ test("a name without a language is no obstacle", async () => {
 test("a video that is still being written has to wait", async () => {
   const video = join(season, `${E3}.mkv`), { atime, mtime } = statSync(video);
   utimesSync(video, new Date(), new Date());
-  writeFileSync(join(season, `${E3}.en.srt`), golden("en.late.srt"));
+  writeFileSync(join(season, `${E3}.en.srt`), srt("en.late"));
   const id = jobOf(await hook(`${SHOW}/${E3}.mkv`, `${SHOW}/${E3}.en.srt`));
   const waiting = await until("the task to be put off", async () => (await ok("GET", `/jobs/${id}`)).tasks.find((t) => t.ready));
   assert.match(waiting.message, /still being written/);
@@ -167,7 +167,7 @@ test("work continues after the container is killed", { skip: !container }, async
   const { id } = await ok("POST", "/jobs", { action: "sync", library: home.library, kind: "movies", title: 1, subtitles: [s.id] });
   await until("the transcriber", () => docker("top", container).includes("transcriber"));
   docker("kill", container);
-  assert.deepEqual(readFileSync(FILM_FILE), golden("en.cut.srt"));
+  assert.deepEqual(readFileSync(FILM_FILE), srt("en.cut"));
   docker("start", container);
   await home.isUp();
   let peak = 0;
@@ -183,7 +183,7 @@ test("work continues after the container is killed", { skip: !container }, async
 });
 
 test("a missing subtitle is searched for", async () => {
-  home.found = golden("de.cut.srt");
+  home.found = srt("de.cut");
   const detail = await ok("GET", `/libraries/${home.library}/movies/1`);
   assert.deepEqual(detail.entries[0].missing.map((m) => m.code2), ["de"]);
   const missing = [{ episode: null, label: "Tears of Steel", language: "de" }];

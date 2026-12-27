@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startBazarr } from "./bazarr.mjs";
-import { Dashboard, MEDIA_IN, OWN, docker, golden, logs, off, pause, until } from "./setup.mjs";
+import { Dashboard, MEDIA_IN, OWN, docker, logs, off, pause, srt, until } from "./setup.mjs";
 
 const home = new Dashboard("replace", 8896);
 const { ok, jobDone, subtitle, addLibrary, container, season, film } = home;
@@ -20,7 +20,7 @@ const LOFT = join(home.media, "Loft"), LOFT_FILE = join(LOFT, "Films", "Tears of
 
 before(async () => {
   await home.start(
-    { [E1_FILE]: "en.late.srt", [FILM_FILE]: "en.cut.srt" },
+    { [E1_FILE]: "en.late", [FILM_FILE]: "en.cut" },
     "-e", "PUID=0", "-e", "PGID=0", "-e", "SPEECH_THREADS=1", "-e", "SPEECH_MODEL=tiny", "-e", "SPEECH_BEAM=1", "--tmpfs=/config/mounted:ro,uid=1234",
   );
   await home.addHome();
@@ -30,7 +30,7 @@ afterEach(home.explain);
 
 /** Lets Bazarr find this subtitle, which only counts as a download of its own then. */
 function download(name, item) {
-  home.found = golden(name);
+  home.found = srt(name);
   home.bazarr.download(new URLSearchParams({ ...item, language: "en" }));
 }
 const EPISODE = { seriesid: 1, episodeid: 1101 }, MOVIE = { radarrid: 1 };
@@ -61,8 +61,8 @@ test("something in /config that can't be changed is no obstacle", { skip: !OWN }
 });
 
 test("replacing a subtitle gets a new one and syncs it", async () => {
-  download("en.pal.srt", EPISODE);
-  home.found = golden("en.early.srt");
+  download("en.pal", EPISODE);
+  home.found = srt("en.early");
   const { mode, uid, gid } = statSync(E1_FILE);
   const { id } = await replace("series", await subtitle("S01E01"));
   const { tasks } = await jobDone(id);
@@ -74,31 +74,31 @@ test("replacing a subtitle gets a new one and syncs it", async () => {
 });
 
 test("the old subtitle comes back when there is no other", async () => {
-  download("en.pal.srt", EPISODE);
+  download("en.pal", EPISODE);
   home.found = null;
   const { id } = await replace("series", await subtitle("S01E01"));
   const { tasks } = await jobDone(id);
   assert.deepEqual([tasks.length, tasks[0].state], [1, "skipped"], tasks[0].message);
   assert.match(tasks[0].message, /the old one was kept/);
-  assert.deepEqual(readFileSync(E1_FILE), golden("en.pal.srt"));
+  assert.deepEqual(readFileSync(E1_FILE), srt("en.pal"));
 });
 
 test("everything with a problem is replaced at once, and nothing is lost if there is no other", async () => {
   const url = home.bazarrUrl.replace(/\d+$/, (port) => +port + 1);
-  let first = golden("en.cut.srt");
+  let first = srt("en.cut");
   loft = await startBazarr({ tv: join(LOFT, "TV"), movies: join(LOFT, "Films"), port: +new URL(url).port, queued: true, find: () => first, delay: () => 3000 });
   loft.download(new URLSearchParams({ ...MOVIE, language: "en" }));
   first = null;
   loft.id = await addLibrary("Loft", url, loft.key, [["/movies", `${MEDIA_IN}/Loft/Films`]]);
 
-  download("en.pal.srt", MOVIE);
+  download("en.pal", MOVIE);
   await stillOff(home.library, FILM);
   await stillOff(loft.id, FILM);
   assert.deepEqual(await problems(), [["Home", 1, 0, 0], ["Loft", 1, 0, 0]]);
   assert.deepEqual(await problems(`?library=${home.library}`), [["Home", 1, 0, 0]]);
   assert.deepEqual(await problems("?q=nothing+like+it"), []);
 
-  home.found = golden("en.early.srt");
+  home.found = srt("en.early");
   home.delay = () => 3000;
   const old = now(LOFT_FILE), calls = loft.calls.length;
   const gone = [watch(FILM_FILE), watch(LOFT_FILE)];
@@ -125,11 +125,11 @@ test("everything with a problem is replaced at once, and nothing is lost if ther
 
 test("cancelling halfway leaves every subtitle old or fully replaced", async () => {
   home.delay = () => 0;
-  download("en.pal.srt", EPISODE);
-  download("en.pal.srt", MOVIE);
+  download("en.pal", EPISODE);
+  download("en.pal", MOVIE);
   await stillOff(home.library, E1, FILM);
   home.delay = (video) => (video === `${FILM}.mkv` ? 8000 : 0);
-  home.found = golden("en.early.srt");
+  home.found = srt("en.early");
   const old = [now(FILM_FILE), now(LOFT_FILE)];
   const { id, added } = await ok("POST", "/problems", { action: "replace" });
   assert.equal(added, 3);
@@ -152,7 +152,7 @@ test("cancelling halfway leaves every subtitle old or fully replaced", async () 
 
 test("a subtitle is still there after the container is killed during its search", { skip: !container }, async () => {
   home.delay = () => 0;
-  download("en.pal.srt", MOVIE);
+  download("en.pal", MOVIE);
   home.found = null;
   home.delay = () => 8000;
   const old = now(FILM_FILE);

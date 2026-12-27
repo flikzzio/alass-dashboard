@@ -10,7 +10,7 @@
 //   CONTAINER  the container's name, for the tests that look at it from outside
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { startBazarr } from "./bazarr.mjs";
@@ -49,14 +49,34 @@ if (import.meta.main) for (const name of ["sync", "replace"]) makeMedia(join(MED
 
 // ---- subtitles ----
 
-export const golden = (name) => readFileSync(join(here, "../server/tests/golden", name));
+// The film's subtitles have a line for every four words that are spoken. The server wants 20 lines to match the transcript,
+// which comes out a little different on every processor, and hardly more of the original's 76 long lines do.
+const ERRORS = {
+  late: (t) => t + 3.7,
+  early: (t) => t - 8.2,
+  cut: (t, start) => t + (start < 300 ? 1.5 : 12.5),
+  pal: (t) => t * 0.96 + 1,
+};
+const read = (language) => readFileSync(join(here, `media/${language}.srt`), "utf8");
+const seconds = (time) => time.split(/[:,]/).reduce((sum, n, i) => sum + n * [3600, 60, 1, 0.001][i], 0);
+const time = (t) => new Date(Math.round(t * 1000)).toISOString().slice(11, 23).replace(".", ",");
+
+/** The film's subtitle in a language with an error in its times, such as "en.late". */
+export function srt(name) {
+  const [language, error] = name.split(".");
+  return Buffer.from(read(language).replace(/(\S+) --> (\S+)/g, (_, from, to) => {
+    const start = seconds(from);
+    return [start, seconds(to)].map((t) => time(ERRORS[error](t, start))).join(" --> ");
+  }));
+}
+
 export const DELAY = 0.834; // the film's sound starts this much late
-const starts = (srt) => [...srt.toString("utf8").matchAll(/(\d+):(\d+):(\d+),(\d+) -->/g)].map((m) => +m[1] * 3600 + +m[2] * 60 + +m[3] + m[4] / 1000);
-const truth = starts(golden("en.plain.srt")).map((t) => t + DELAY);
+const starts = (text) => [...text.matchAll(/(\S+) -->/g)].map((m) => seconds(m[1]));
+const truth = starts(read("en")).map((t) => t + DELAY);
 
 /** Typical and nearly worst distance of the lines from where they belong. */
 export function off(path) {
-  const d = starts(readFileSync(path)).map((t, i) => Math.abs(t - truth[i])).sort((a, b) => a - b);
+  const d = starts(readFileSync(path, "utf8")).map((t, i) => Math.abs(t - truth[i])).sort((a, b) => a - b);
   assert.equal(d.length, truth.length, "no line may be lost");
   return { median: d[d.length >> 1], most: d[Math.floor(d.length * 0.85)] };
 }
@@ -118,7 +138,7 @@ export class Dashboard {
   /** Subtitles are what the media folder has to begin with, by their path. */
   async start(subtitles, ...options) {
     makeMedia(this.media);
-    for (const [path, name] of Object.entries(subtitles)) copyFileSync(join(here, "../server/tests/golden", name), path);
+    for (const [path, name] of Object.entries(subtitles)) writeFileSync(path, srt(name));
     this.bazarr = await startBazarr({
       tv: this.tv, movies: this.movies, port: +new URL(this.bazarrUrl).port, find: () => this.found, delay: (video) => this.delay(video),
     });

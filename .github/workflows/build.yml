@@ -170,7 +170,10 @@ jobs:
           ffmpeg -version
 
       - name: Test the image
-        run: node --test --test-concurrency=5 --test-reporter=spec e2e/
+        # transcripts differ a little between processors
+        run: |
+          lscpu | grep 'Model name'
+          node --test --test-concurrency=5 --test-reporter=spec e2e/
 
       - name: Keep the tested image for publishing
         if: github.event_name == 'push'
