@@ -28,7 +28,7 @@ export function SettingsPage({ libraries }: { libraries: Library[] }) {
       </section>
       {!data ? <Loading error={error} /> : (
         <>
-          <Command libraries={libraries} token={data.token} />
+          <Commands libraries={libraries} token={data.token} />
           <Import libraries={libraries} />
           <section className="card">
             <h2>This container</h2>
@@ -54,42 +54,50 @@ export function SettingsPage({ libraries }: { libraries: Library[] }) {
 
 const LOCAL = /^(localhost|127\.|\[::1\])/;
 
-function Command({ libraries, token }: { libraries: Library[]; token: string }) {
+function Commands({ libraries, token }: { libraries: Library[]; token: string }) {
   const [address, setAddress] = useState(location.origin);
   const [asking, ask] = useState(false);
-  const [picked, pick] = useState(String(libraries[0].id));
-  const ref = useRef<HTMLElement>(null);
-  const library = libraries.find((l) => String(l.id) === picked) ?? libraries[0];
-  const command = `curl -sS -m 10 -H "X-Api-Key: ${token}" ${address.replace(/\/+$/, "")}/api/hooks/bazarr/${library.slug} --data-raw {{episode}} --data-raw {{subtitles}}`;
+  const several = libraries.length > 1;
   const local = LOCAL.test(address.replace(/^\w+:\/\//, ""));
+  return (
+    <section className="card">
+      <h2>Sync new downloads</h2>
+      <p className="muted">{several ? "In each Bazarr open Settings, Subtitles, turn on Custom Post-Processing and paste its own command." : "In Bazarr open Settings, Subtitles, turn on Custom Post-Processing and paste this command."} Leave the score limits off.</p>
+      <label className="field">Address of this dashboard, as Bazarr reaches it<input value={address} onChange={(e) => setAddress(e.target.value)} /></label>
+      {local && <Notice kind="warning">Bazarr can't reach this address from its own container. Use the server's name or address in your network, or the container's name if both share a Docker network.</Notice>}
+      <ul className="commands">
+        {libraries.map((l) => (
+          <Command key={l.id} library={l} text={`curl -sS -m 10 -H "X-Api-Key: ${token}" ${address.replace(/\/+$/, "")}/api/hooks/bazarr/${l.slug} --data-raw {{episode}} --data-raw {{subtitles}}`} />
+        ))}
+      </ul>
+      <Button onClick={() => ask(true)}>Make a new key</Button>
+      {asking && (
+        <Confirm title="Make a new key?" action="Make a new key" onClose={() => ask(false)} onYes={async () => { await send("POST", "/settings/token"); refresh((p) => p === "/settings"); }}>
+          <p>The current key stops working at once. {several ? "Paste the new commands into every Bazarr afterwards." : "Paste the new command into Bazarr afterwards."}</p>
+        </Confirm>
+      )}
+    </section>
+  );
+}
+
+function Command({ library, text }: { library: Library; text: string }) {
+  const ref = useRef<HTMLElement>(null);
 
   async function copy() {
     // the clipboard API only exists on HTTPS and localhost
     getSelection()?.selectAllChildren(ref.current!);
-    const done = navigator.clipboard ? await navigator.clipboard.writeText(command).then(() => true, () => false) : document.execCommand("copy");
-    toast(done ? "Copied" : "Press Ctrl+C to copy the selected command", !done);
+    const done = navigator.clipboard ? await navigator.clipboard.writeText(text).then(() => true, () => false) : document.execCommand("copy");
+    toast(done ? `Copied the command for ${library.name}` : "Press Ctrl+C to copy the selected command", !done);
   }
 
   return (
-    <section className="card">
-      <h2>Sync new downloads</h2>
-      <p className="muted">In Bazarr open Settings, Subtitles, turn on Custom Post-Processing and paste this command. Leave the score limits off.</p>
-      <div className="pair">
-        <label className="field">Address of this dashboard, as Bazarr reaches it<input value={address} onChange={(e) => setAddress(e.target.value)} /></label>
-        {libraries.length > 1 && <div className="field">Bazarr of<Select label="Library" value={String(library.id)} onChange={pick} options={libraries.map((l) => [String(l.id), l.name])} /></div>}
+    <li>
+      <div className="command-head">
+        <div><h3>{library.name}</h3><span className="muted">{library.url}</span></div>
+        <Button icon="copy" aria-label={`Copy the command for ${library.name}`} onClick={copy}>Copy</Button>
       </div>
-      {local && <Notice kind="warning">Bazarr can't reach this address from its own container. Use the server's name or address in your network, or the container's name if both share a Docker network.</Notice>}
-      <pre className="command"><code ref={ref}>{command}</code></pre>
-      <div className="actions">
-        <Button look="main" icon="copy" onClick={copy}>Copy</Button>
-        <Button onClick={() => ask(true)}>Make a new key</Button>
-      </div>
-      {asking && (
-        <Confirm title="Make a new key?" action="Make a new key" onClose={() => ask(false)} onYes={async () => { await send("POST", "/settings/token"); refresh((p) => p === "/settings"); }}>
-          <p>The current key stops working at once. Paste the new command into every Bazarr afterwards.</p>
-        </Confirm>
-      )}
-    </section>
+      <pre className="command"><code ref={ref}>{text}</code></pre>
+    </li>
   );
 }
 

@@ -34,7 +34,8 @@ minutes, as it compiles ffmpeg, alass and whisper.cpp for your machine's archite
 2. Enter Bazarr's address and API key. The dashboard suggests which folder in `/media` belongs to which folder in
    Bazarr; correct it if needed. Run more than one Bazarr? Add a library for each in **Settings**.
 3. Copy the command from **Settings, Sync new downloads** into Bazarr under **Settings, Subtitles, Custom
-   Post-Processing**, and turn off Bazarr's own subtitle synchronization. The command looks like this:
+   Post-Processing**, and turn off Bazarr's own subtitle synchronization. Every library has its own command, so
+   don't use one for two Bazarrs. It looks like this:
 
    ```
    curl -sS -m 10 -H "X-Api-Key: KEY" http://YOUR-SERVER:8899/api/hooks/bazarr/home --data-raw {{episode}} --data-raw {{subtitles}}
