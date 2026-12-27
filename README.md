@@ -8,6 +8,7 @@ what it did in a web dashboard. Everything runs in one small container.
   aligned with a subtitle that fits, or with speech activity.
 - **It leaves good subtitles alone**, and doesn't touch a subtitle when no correction is good enough.
 - **Every change can be undone.** The earlier version is kept for 60 days.
+- **Problems can be fixed in one go.** Sync or replace every subtitle that is still off or failed, in all libraries.
 - **It does next to nothing when idle.** Decoding and transcribing run in separate processes that end with the job.
 
 ## Install
@@ -76,6 +77,21 @@ needed (82 MB for `base`).
    changed when a correction fits clearly better.
 
 Forced subtitles skip steps 2 and 3. Pictures (PGS, VobSub) can't be synced.
+
+## Subtitles with problems
+
+The overview shows how many subtitles are still off or failed right now. **Sync again** tries all of them once more,
+for example after an update or with a better speech model. **Replace all** has Bazarr ban the current versions and look
+for others, which are then synced. In **Activity** the same buttons only take what matches your search and library.
+
+- The old subtitle stays in place until another one has arrived. Bazarr itself deletes the file when it bans a version,
+  so it is put back within a moment. If nothing else is found, the old one is kept as it was, but stays banned.
+- A subtitle with work in the queue is left out, and so is one whose show or movie Bazarr doesn't know.
+- **Cancel all** in the queue stops the work in every library. Subtitles that have already been replaced are still
+  synced.
+
+The queue tells how much time is left, judged by the last 20 tasks of each kind. It says nothing until there have been
+three.
 
 ## Security
 

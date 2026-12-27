@@ -473,8 +473,6 @@ pub fn cancel(app: &App, scope: Scope) -> Result<()> {
             live.cancel.store(true, Relaxed);
         }
     }
-    // a replacement that a crash had put back into the queue may have left its file missing
-    worker::put_back_missing(app)?;
     let mut jobs: Vec<i64> = tasks.into_iter().map(|(_, job)| job).collect();
     jobs.sort();
     jobs.dedup();
@@ -482,7 +480,8 @@ pub fn cancel(app: &App, scope: Scope) -> Result<()> {
         close_job(app, job)?;
         app.emit("job", json!({ "id": job }));
     }
-    Ok(())
+    // a replacement that a crash had put back into the queue may have left its file missing
+    worker::put_back_missing(app)
 }
 
 /// Starts the failed and cancelled tasks of a job again, except for subtitles that something else is being done to.
