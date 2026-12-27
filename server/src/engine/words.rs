@@ -329,7 +329,6 @@ pub fn as_cues(words: &[Word]) -> Vec<Cue> {
         .map(|l| Cue {
             start: ms(l[0].start),
             end: ms(l[l.len() - 1].end),
-            extra: String::new(),
             text: l.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "),
         })
         .collect()
@@ -342,12 +341,7 @@ mod tests {
     /// A line every five seconds, each measured at `offset` give or take 0.15 s.
     fn fitted(lines: usize, offset: impl Fn(usize) -> f64) -> Fix {
         let cues: Vec<Cue> = (0..lines as i64)
-            .map(|i| Cue {
-                start: 20_000 + i * 5000,
-                end: 22_000 + i * 5000,
-                extra: String::new(),
-                text: String::new(),
-            })
+            .map(|i| Cue { start: 20_000 + i * 5000, end: 22_000 + i * 5000, text: String::new() })
             .collect();
         let measured: Vec<_> = (0..lines).map(|i| Some(offset(i) + [0.0, 0.15, -0.1, 0.05, -0.15][i % 5])).collect();
         fix(&cues, &measured).unwrap()

@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn sums_up_moves() {
-        let cue = |start| Cue { start, end: start + 1000, extra: String::new(), text: "a".into() };
+        let cue = |start| Cue { start, end: start + 1000, text: "a".into() };
         let before: Vec<Cue> = (0..500).map(|i| cue(i * 5000)).collect();
         let cut = srt::shifted(&before, |i| if i < 100 { 1.0 } else { -2.5 });
         assert_eq!(moves(&before, &cut), [(0.0, 1.0), (500.0, -2.5)]);

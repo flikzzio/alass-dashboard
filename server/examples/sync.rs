@@ -6,6 +6,7 @@ use alass_dashboard::{
     engine::{run::Ctx, sync},
     srt,
 };
+use anyhow::Context;
 use std::{fs, path::Path};
 
 fn main() -> anyhow::Result<()> {
@@ -23,11 +24,12 @@ fn main() -> anyhow::Result<()> {
         note: &|line| eprintln!("{line}"),
         progress: &|p| eprintln!("{:.0}%", p * 100.0),
     };
-    let cues = srt::parse(&srt::decode(&fs::read(subtitle)?));
+    let file = fs::read(subtitle)?;
+    let cues = srt::parse(&srt::decode(&file));
     let report = sync::sync(&ctx, Path::new(video), Path::new(subtitle), &cues)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     if let (Some(cues), Some(output)) = (&report.cues, output.first()) {
-        fs::write(output, srt::render(cues))?;
+        fs::write(output, srt::retime(&file, cues).context("the new times don't fit the file")?)?;
     }
     Ok(())
 }

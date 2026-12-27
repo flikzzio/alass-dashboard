@@ -242,7 +242,7 @@ impl Detector {
                     let last = i - 1;
                     if last - from >= 50 {
                         let ms = |step: usize| step as i64 * 10;
-                        spans.push(Cue { start: ms(from), end: ms(last), extra: String::new(), text: String::new() });
+                        spans.push(Cue { start: ms(from), end: ms(last), text: String::new() });
                     }
                     start = None;
                 }

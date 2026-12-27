@@ -174,8 +174,9 @@ fn sync_subtitle(app: &App, task: &Task, live: &Live) -> Result<Outcome> {
         if files::stamp(&path)? != stamp {
             return Ok(Outcome::Later(db::now() + 5, "The subtitle changed during the sync, starting again".into()));
         }
+        let new = srt::retime(&bytes, new).context("the new times don't fit the file")?;
         entry.backup = Some(files::back_up(&path, &app.folder("backups")).context("could not back up the subtitle")?);
-        files::replace(&path, srt::render(new).as_bytes()).context("could not write the subtitle")?;
+        files::replace(&path, &new).context("could not write the subtitle")?;
         stamp = files::stamp(&path)?;
     }
     entry.method = report.method;

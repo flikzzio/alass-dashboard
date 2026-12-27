@@ -200,7 +200,8 @@ test("text in an old encoding survives", async () => {
   const got = await hook(`${v}.mkv`, `${v}.fr.srt`);
   const { tasks } = await jobDone(+got.text.match(/job (\d+)/)[1]);
   assert.match(tasks[0].message, /^Synced/);
-  assert.equal(readFileSync(file, "utf8").split(line).length, text.split(line).length, "every line is complete and readable");
+  const untimed = (s) => s.replace(/\d+:\d+:\d+,\d+/g, "");
+  assert.equal(untimed(readFileSync(file, "latin1")), untimed(text), "nothing but the times has changed");
 });
 
 test("a name without a language is no obstacle", async () => {
