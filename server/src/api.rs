@@ -291,10 +291,14 @@ async fn change_library(State(app): Shared, Path(id): Path<i64>, Json(form): Jso
 
 async fn save_library(app: Arc<App>, id: Option<i64>, form: library::Form) -> Answer {
     work(app, move |app| {
-        if let Some(id) = id {
-            library_of(&app, id)?;
-        }
+        let before = id.map(|id| library_of(&app, id)).transpose()?;
         let id = library::save(&app.db, id, form)?;
+        // the numbers of its films mean something else at another address
+        let from = |l: &library::Library| [l.url.clone(), l.sonarr.url.clone(), l.radarr.url.clone()];
+        let now = library_of(&app, id)?;
+        if before.is_none_or(|before| from(&before) != from(&now)) {
+            catalog::forget_posters(&app, id);
+        }
         catalog::refresh(&app, id, true);
         Ok(Json(json!({ "id": id })))
     })
@@ -304,7 +308,8 @@ async fn save_library(app: Arc<App>, id: Option<i64>, form: library::Form) -> An
 async fn delete_library(State(app): Shared, Path(id): Path<i64>) -> Answer {
     work(app, move |app| {
         queue::cancel(&app, Scope::Library(id))?;
-        app.db.get().execute("DELETE FROM libraries WHERE id = ?", [id])?;
+        library::delete(&app.db, id)?;
+        catalog::forget_posters(&app, id);
         app.emit("library", json!({ "id": id }));
         Ok(Json(json!({})))
     })

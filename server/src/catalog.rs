@@ -509,6 +509,16 @@ pub fn poster(app: &App, l: &Library, kind: &str, id: i64) -> Result<Option<Vec<
     Ok(picture)
 }
 
+/// Deletes the posters of a library that is gone or has got another address.
+pub fn forget_posters(app: &App, library: i64) {
+    let own = format!("{library}-");
+    for entry in fs::read_dir(app.folder("posters")).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&own) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 // ---- setting up a library ----
 
 /// Finds where Bazarr's folders are in this container, by looking for the same show and movie folders under /media.

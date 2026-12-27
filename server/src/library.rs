@@ -161,11 +161,28 @@ pub fn save(db: &Db, id: Option<i64>, form: Form) -> Result<i64> {
         n += 1;
     }
     c.execute(
-        "INSERT INTO libraries (name, slug, url, api_key, folders, sonarr_url, sonarr_key, radarr_url, radarr_key, added)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO libraries (id, name, slug, url, api_key, folders, sonarr_url, sonarr_key, radarr_url, radarr_key, added)
+         VALUES (1 + max((SELECT ifnull(max(id), 0) FROM libraries),
+                         ifnull((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'last_library'), 0)),
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![name, slug, url, form.api_key.trim(), folders, sonarr, form.sonarr.api_key.trim(), radarr, form.radarr.api_key.trim(), now()],
     )?;
     Ok(c.last_insert_rowid())
+}
+
+/// Deletes a library with everything known about it. Its number is never given to another one, because browsers keep the
+/// posters they have loaded under it.
+pub fn delete(db: &Db, id: i64) -> Result<()> {
+    let mut c = db.get();
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM libraries WHERE id = ?", [id])?;
+    tx.execute(
+        "INSERT INTO settings VALUES ('last_library', ?1)
+         ON CONFLICT DO UPDATE SET value = max(CAST(value AS INTEGER), ?1)",
+        [id],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn slug(name: &str) -> String {
@@ -276,5 +293,10 @@ mod tests {
         assert_eq!(l.folders, [("/tv".into(), "/media/TV".into())]);
         let other = save(&db, None, form("4k films", "x")).unwrap();
         assert_eq!(get(&db, other).unwrap().unwrap().slug, "4k-films-2");
+        // a new library must not be taken for a deleted one
+        delete(&db, id).unwrap();
+        delete(&db, other).unwrap();
+        delete(&db, id).unwrap();
+        assert_eq!(save(&db, None, form("New", "x")).unwrap(), other + 1);
     }
 }
