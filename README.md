@@ -27,8 +27,8 @@ services:
     restart: unless-stopped
 ```
 
-`PUID` and `PGID` are the user and group that own your media (99 and 100 on Unraid). The first build takes 10 minutes
-or more, as it compiles ffmpeg, alass and whisper.cpp for your machine's architecture (amd64 or arm64).
+`PUID` and `PGID` are the user and group that own your media (99 and 100 on Unraid). The first build takes 5 to 15
+minutes, as it compiles ffmpeg, alass and whisper.cpp for your machine's architecture (amd64 or arm64).
 
 1. Start it with `docker compose up -d` and open `http://YOUR-SERVER:8899`.
 2. Enter Bazarr's address and API key. The dashboard suggests which folder in `/media` belongs to which folder in
@@ -67,7 +67,7 @@ needed (82 MB for `base`).
 
 1. The audio track in the original language is transcribed once per video, with the time of every word.
 2. A subtitle in the spoken language is matched line by line with these words. This corrects a wrong start, cuts, and
-   another frame rate.
+   another frame rate. It is also tried when the file's name doesn't tell the language, as in `Film.srt`.
 3. A subtitle in another language is aligned with one in the spoken language, either next to the video or inside it,
    after that one has been matched to the speech.
 4. If too few lines match, the subtitle is compared with speech activity in sections of eight minutes. It is only
