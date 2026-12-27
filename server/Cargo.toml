@@ -1,6 +1,6 @@
 [package]
 name = "alass-dashboard"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 license = "MIT"
 description = "Re-times subtitles to the speech in the video, with a web dashboard"
